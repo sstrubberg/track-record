@@ -347,45 +347,6 @@ DEFAULT_PAGE_SIZE = 50
 
 def build_ui() -> None:
     state = {
-        "genre_plan": load_plan(GENRE_PLAN_FILE),
-        "mood_plan": load_plan(MOOD_PLAN_FILE),
-        "charts_plan": load_plan(CHARTS_PLAN_FILE),
-        "metadata_plan": load_plan(METADATA_PLAN_FILE),
-        # The value typed/edited for each Metadata row, keyed by
-        # (track_id, field) - same survive-a-page-turn reasoning as
-        # "checked" below. Absent = use the row's own suggestion.
-        "metadata_values": {},
-        # Checked/category-choice state used to live entirely in the
-        # live ui.checkbox/ui.select objects themselves, read directly
-        # at save time - fine when every row was always on screen, but
-        # pagination (below) only keeps the current page's rows
-        # rendered at all. These two dicts, keyed by (track_id, kind,
-        # tag), are the actual source of truth now; checkboxes/selects
-        # just read their initial value from here and write back on
-        # change, so a check made on page 1 survives navigating to
-        # page 4 and back, even though the page-1 checkbox itself gets
-        # torn down and rebuilt in between.
-        "checked": {},
-        "category_choice": {},
-        "page": 1,
-        "page_size": DEFAULT_PAGE_SIZE,
-        # Which tracks' expansions are open - ui.expansion's own open/
-        # closed state doesn't survive review_section.refresh() (a full
-        # rebuild recreates every expansion fresh, defaulting closed),
-        # and several actions already call refresh() unconditionally
-        # (Select all, per-track "select all", sibling-edit genre sync
-        # below) - without this, any of those would silently collapse
-        # every track you had open. Same persistent-dict-survives-a-
-        # rebuild pattern as "checked" above.
-        "expanded_tracks": set(),
-        # Cached whole-library track list, used only to turn a saved
-        # scan_progress cursor (a track id) into an "X of Y tracks
-        # scanned" count for the caption below - None until first
-        # needed, then kept for the rest of the session rather than
-        # re-fetched on every render. Cleared after a whole-library
-        # scan actually runs, since that's the one time the count or
-        # the cursor could plausibly have changed.
-        "library_snapshot": None,
         # Last "Check for Updates" result in the Settings dialog's Audio
         # models card, keyed by model_versions.ModelFile.label - None
         # until checked at least once this session (nothing checks the
@@ -395,17 +356,6 @@ def build_ui() -> None:
         # stale "update available" for a version that's already applied.
         "model_check_results": {},
     }
-    progress = {
-        "current": 0, "total": 0, "phase": "", "artist": "", "title": "", "result": None,
-        "rendered": -1, "stopping": False,
-        # time.monotonic() timestamp of when the *current phase*
-        # started - not wall-clock time, since a system clock change
-        # mid-run shouldn't skew the estimate. Used by update_progress()
-        # below for a live countdown; None means "no phase running, or
-        # too early in one to estimate yet."
-        "phase_started_at": None,
-    }
-    stop_event = threading.Event()
     genre_weights = scoring.load_weights()  # just for the "cleared the N% bar" badge text, per kind
     mood_weights = scoring.load_weights(mood_plan.WEIGHTS_PATH)
     charts_weights = scoring.load_weights(charts_plan_module.WEIGHTS_PATH)
@@ -510,1153 +460,1282 @@ def build_ui() -> None:
     except Exception as e:
         track_options_error = str(e)
 
-    with ui.row().classes("items-center gap-2"):
-        scan_mode_select = ui.select(
-            {"all": "Whole library", "recent": "Most recently added", "incoming": "Incoming", "track": "Single track"},
-            value="all",
-            label="scan",
-        ).classes("w-48")
-        limit_input = ui.number(label="count (optional)", min=1).classes("w-40")
-        track_picker = ui.select(
-            track_options, label="track", with_input=True,
-        ).props("dense outlined").classes("w-96")
-        track_picker.visible = False
-        generate_button = ui.button("Generate Plan")
-        stop_button = ui.button("Stop", icon="stop", color="negative")
-        stop_button.visible = False
-
-    scan_mode_hint = ui.label(scan_mode_hints["all"]).classes("text-xs text-gray-500")
-    if track_options_error:
-        track_picker_error = ui.label(
-            f"Couldn't load your track list at startup ({track_options_error}) - "
-            f"make sure Lexicon is open, then restart Track Record to use this."
-        ).classes("text-xs text-red-600")
-        track_picker_error.visible = False
-
-    def on_scan_mode_change(e) -> None:
-        scan_mode_hint.set_text(scan_mode_hints[e.value])
-        limit_input.visible = e.value != "track"
-        track_picker.visible = e.value == "track" and not track_options_error
-        if track_options_error:
-            track_picker_error.visible = e.value == "track"
-        scan_progress_caption.refresh()
-
-    scan_mode_select.on_value_change(on_scan_mode_change)
-
-    with ui.row().classes("items-center gap-4"):
-        ui.label("Include:").classes("text-sm text-gray-500")
-        genre_enabled_checkbox = ui.checkbox("Genre / Subgenre", value=True).props("dense")
-        mood_enabled_checkbox = ui.checkbox("Mood / Theme", value=True).props("dense")
-        # No per-source checkbox row for Charts, same as Mood/Theme -
-        # just the one source (billboard-tag's own chart-cache match),
-        # nothing yet to toggle between.
-        charts_enabled_checkbox = ui.checkbox("Charts", value=True).props("dense")
-        # Off by default, unlike the three tag actions: it *replaces*
-        # Album / Year / Genre values rather than adding tags, asks
-        # MusicBrainz about each track (~1/second), and is meant for
-        # Incoming / recent scans, not a whole-library pass.
-        metadata_enabled_checkbox = ui.checkbox("Album / Year / Genre fixes", value=False).props("dense")
-        metadata_enabled_checkbox.tooltip(
-            "Finds placeholder or compilation albums, wrong years and junk genres, and proposes "
-            "the original album/year (MusicBrainz) and the artist's usual genre. Nothing is "
-            "pre-checked; you review, edit and apply each fix. Best with Incoming or Most recently added."
-        )
-        genre_enabled_checkbox.on_value_change(lambda: scan_progress_caption.refresh())
-        mood_enabled_checkbox.on_value_change(lambda: scan_progress_caption.refresh())
-        charts_enabled_checkbox.on_value_change(lambda: scan_progress_caption.refresh())
-
-    # Which Genre/Subgenre fetch sources actually run - unchecking one
-    # skips it entirely for the run, not just down-weights it (that's
-    # still source_weights.yaml's job). Useful on its own: the two audio
-    # models are by far the slowest part of a run (local inference per
-    # track), so a metadata-only pass with both off is a much faster way
-    # to sanity-check Discogs coverage. Only meaningful (and only shown)
-    # when Genre/Subgenre itself is checked above - Mood/Theme has just
-    # the one source, nothing yet to toggle. MusicBrainz was a source
-    # here through 2026-08-07 - dropped (see plan.py) after consistently
-    # disappointing suggestions; audio_model_genre_effnet took its slot,
-    # a second, architecturally-independent audio model rather than a
-    # second web lookup.
-    SOURCE_LABELS = {
-        "discogs": "Discogs",
-        "audio_model": "Audio Model (discogs-maest)",
-        "audio_model_genre_effnet": "Audio Model (genre_discogs400)",
-    }
-    with ui.row().classes("items-center gap-4") as source_row:
-        ui.label("Genre/Subgenre sources:").classes("text-sm text-gray-500")
-        source_checkboxes = {
-            name: ui.checkbox(label, value=True).props("dense")
-            for name, label in SOURCE_LABELS.items()
+    def build_experience(mode: str) -> None:
+        """One tab of the app: scan controls, progress, review list and
+        Apply for either the Tags experience (Genre/Subgenre, Mood/Theme,
+        Charts) or the Metadata experience (Album / Year / Genre fixes).
+        Everything stateful - plans, checked boxes, paging, progress,
+        the stop flag - is local to the call, so the two tabs never see
+        each other's plans."""
+        has_tags = mode == "tags"
+        state = {
+            # Each tab only ever holds its own plans: Tags the genre/
+            # mood/charts ones, Metadata the album/year/genre one.
+            "genre_plan": load_plan(GENRE_PLAN_FILE) if has_tags else None,
+            "mood_plan": load_plan(MOOD_PLAN_FILE) if has_tags else None,
+            "charts_plan": load_plan(CHARTS_PLAN_FILE) if has_tags else None,
+            "metadata_plan": None if has_tags else load_plan(METADATA_PLAN_FILE),
+            # The value typed/edited for each Metadata row, keyed by
+            # (track_id, field) - same survive-a-page-turn reasoning as
+            # "checked" below. Absent = use the row's own suggestion.
+            "metadata_values": {},
+            # Checked/category-choice state used to live entirely in the
+            # live ui.checkbox/ui.select objects themselves, read directly
+            # at save time - fine when every row was always on screen, but
+            # pagination (below) only keeps the current page's rows
+            # rendered at all. These two dicts, keyed by (track_id, kind,
+            # tag), are the actual source of truth now; checkboxes/selects
+            # just read their initial value from here and write back on
+            # change, so a check made on page 1 survives navigating to
+            # page 4 and back, even though the page-1 checkbox itself gets
+            # torn down and rebuilt in between.
+            "checked": {},
+            "category_choice": {},
+            "page": 1,
+            "page_size": DEFAULT_PAGE_SIZE,
+            # Which tracks' expansions are open - ui.expansion's own open/
+            # closed state doesn't survive review_section.refresh() (a full
+            # rebuild recreates every expansion fresh, defaulting closed),
+            # and several actions already call refresh() unconditionally
+            # (Select all, per-track "select all", sibling-edit genre sync
+            # below) - without this, any of those would silently collapse
+            # every track you had open. Same persistent-dict-survives-a-
+            # rebuild pattern as "checked" above.
+            "expanded_tracks": set(),
+            # Cached whole-library track list, used only to turn a saved
+            # scan_progress cursor (a track id) into an "X of Y tracks
+            # scanned" count for the caption below - None until first
+            # needed, then kept for the rest of the session rather than
+            # re-fetched on every render. Cleared after a whole-library
+            # scan actually runs, since that's the one time the count or
+            # the cursor could plausibly have changed.
+            "library_snapshot": None,
         }
-    source_row.bind_visibility_from(genre_enabled_checkbox, "value")
-
-    def get_library_snapshot() -> list[dict] | None:
-        """None (rather than raising) if Lexicon isn't reachable right
-        now - caught directly: this used to call fetch_library()
-        unwrapped, and since scan_progress_caption() runs it on every
-        initial render (default scan mode is "all"), launching the app
-        before Lexicon was open crashed build_ui() itself, not just
-        whatever action actually needed the connection. Cached either
-        way, success or failure, so a still-unreachable Lexicon doesn't
-        retry (and re-fail) on every single refresh."""
-        if state["library_snapshot"] is None and not state.get("library_snapshot_error"):
-            try:
-                state["library_snapshot"] = lexicon_client.fetch_library()
-            except Exception as e:
-                state["library_snapshot_error"] = str(e)
-        return state["library_snapshot"]
-
-    async def reset_scan_progress(action: str, label: str) -> None:
-        with ui.dialog() as confirm_dialog, ui.card():
-            ui.label(
-                f"Reset scan progress for {label}? The next whole-library scan "
-                f"will start over from the beginning instead of continuing where "
-                f"it left off. Tags already applied are untouched - nothing gets "
-                f"un-tagged."
-            )
-            with ui.row().classes("w-full justify-end gap-2 mt-2"):
-                ui.button("Cancel", on_click=lambda: confirm_dialog.submit("cancel")).props("flat")
-                ui.button(
-                    "Reset", color="negative",
-                    on_click=lambda: confirm_dialog.submit("continue"),
-                )
-        if await confirm_dialog != "continue":
-            return
-        scan_progress.reset(action)
-        notify(f"Scan progress reset for {label} - the next whole-library scan starts from the beginning")
-        scan_progress_caption.refresh()
-
-    # Only meaningful for "Whole library" - "Most recently added" is
-    # already a moving window and "Incoming" self-narrows as tracks
-    # leave that bin, so neither has an analogous saved position (see
-    # scan_progress.py). Shown per enabled action, since Genre/Subgenre
-    # and Mood/Theme scans track their own separate positions and a DJ
-    # might only be running one of them right now. Charts deliberately
-    # has no entry here at all - scan_progress.py's ACTIONS only ever
-    # covers "genre"/"mood" (see charts_plan.py's own docstring on why
-    # a saved position isn't worth it for an in-memory chart-cache
-    # lookup), so there's no cursor to show even when Charts is on.
-    @ui.refreshable
-    def scan_progress_caption() -> None:
-        if scan_mode_select.value != "all":
-            return
-        actions = [
-            ("genre", "Genre/Subgenre", genre_enabled_checkbox.value),
-            ("mood", "Mood/Theme", mood_enabled_checkbox.value),
-        ]
-        if not any(enabled for _, _, enabled in actions):
-            return
-        snapshot = get_library_snapshot()
-        if snapshot is None:
-            ui.label(
-                f"Couldn't reach Lexicon to check scan progress ({state['library_snapshot_error']})"
-            ).classes("text-xs text-red-600")
-            return
-        total = len(snapshot)
-        for action, label, enabled in actions:
-            if not enabled:
-                continue
-            cursor = scan_progress.get_cursor(action)
-            scanned = sum(1 for t in snapshot if t["id"] <= cursor) if cursor is not None else 0
-            caught_up = " (fully caught up)" if total and scanned >= total else ""
-            with ui.row().classes("items-center gap-2"):
-                ui.label(f"{label}: {scanned:,} of {total:,} tracks scanned{caught_up}").classes(
-                    "text-xs text-gray-500"
-                )
-                if cursor is not None:
-                    ui.button(
-                        "Reset", on_click=lambda a=action, l=label: reset_scan_progress(a, l)
-                    ).props("flat dense size=sm color=grey")
-
-    scan_progress_caption()
-
-    progress_label = ui.label("").classes("text-gray-500")
-    progress_bar = ui.linear_progress(value=0, show_value=False).classes("w-64")
-    progress_bar.visible = False
-    preview_container = ui.column().classes("gap-0")
-
-    _KIND_CLASSES = {
-        "AUTO": "text-green-600",
-        "REVIEW": "text-gray-400",
-        "REVIEW (low confidence)": "text-orange-400",
-        "CREATE": "text-blue-400",
-    }
-
-    def render_preview(result: dict) -> None:
-        preview_container.clear()
-        with preview_container:
-            for row in result["review"]:
-                if "field" in row:  # a Metadata fix, not a tag
-                    new = row["new"] if row["new"] is not None else "(type one)"
-                    ui.label(
-                        f"FIX  {metadata_plan_module.FIELD_LABELS[row['field']]}: {row['old']} → {new}"
-                    ).classes("text-sm text-blue-500")
-            for row in result["auto"]:
-                kind = "AUTO"
-                ui.label(f"{kind}  {row['tag']}  ({row['confidence']:.0%})").classes(f"text-sm {_KIND_CLASSES[kind]}")
-            for row in result["review"]:
-                if "field" in row:
-                    continue
-                kind = "REVIEW (low confidence)" if row.get("low_confidence") else "REVIEW"
-                ui.label(f"{kind}  {row['tag']}  ({row['confidence']:.0%})").classes(f"text-sm {_KIND_CLASSES[kind]}")
-            for row in result["create"]:
-                kind = "CREATE"
-                ui.label(f"{kind}  {row['tag']}  ({row['confidence']:.0%}) - new tag").classes(f"text-sm {_KIND_CLASSES[kind]}")
-
-    def update_progress() -> None:
-        if not progress["total"]:
-            return
-        suffix = "  (stopping after this track...)" if progress["stopping"] else ""
-        eta = ""
-        # Needs at least one finished track in this phase to have any
-        # real per-track timing to extrapolate from - before that,
-        # showing a guess (e.g. off the very first track's cost alone,
-        # which often eats extra one-time overhead like a model's first
-        # load) would read as confident when it isn't. Re-anchored off
-        # the phase's own start time and recomputed every tick (this
-        # runs on the same 0.3s ui.timer as everything else here), not
-        # just when a new track finishes, so it actually ticks down
-        # smoothly like a countdown rather than jumping once per track.
-        if progress["current"] > 0 and progress["phase_started_at"] is not None:
-            elapsed = time.monotonic() - progress["phase_started_at"]
-            avg_per_track = elapsed / progress["current"]
-            remaining = avg_per_track * progress["total"] - elapsed
-            if remaining > 0:
-                eta = f"  · ~{_format_duration(remaining)} left"
-        progress_label.text = (
-            f"[{progress['phase']} {progress['current']}/{progress['total']}] "
-            f"{progress['artist']} — {progress['title']}{suffix}{eta}"
-        )
-        progress_bar.value = progress["current"] / progress["total"]
-        # Only redraw the preview when a new track's result has actually
-        # arrived - not every timer tick - so it reads as "this track's
-        # findings", replaced by the next track's, not a flicker.
-        if progress["result"] is not None and progress["rendered"] != progress["current"]:
-            progress["rendered"] = progress["current"]
-            render_preview(progress["result"])
-
-    ui.timer(0.3, update_progress)
-
-    @ui.refreshable
-    def review_section() -> None:
-        genre_plan = state["genre_plan"]
-        mood_plan_ = state["mood_plan"]
-        charts_plan = state["charts_plan"]
-        metadata_plan = state["metadata_plan"]
-        if not genre_plan and not mood_plan_ and not charts_plan and not metadata_plan:
-            ui.label("No plan yet - click Generate Plan above.").classes("text-gray-500")
-            return
-
-        categories = lexicon_client.fetch_categories()
-        category_options = {c["id"]: c["label"] for c in categories}
-        min_conf_by_kind = {
-            "genre": genre_weights.get("auto_include", {}).get("min_confidence", 1.0),
-            "mood": mood_weights.get("auto_include", {}).get("min_confidence", 1.0),
-            "charts": charts_weights.get("auto_include", {}).get("min_confidence", 1.0),
+        progress = {
+            "current": 0, "total": 0, "phase": "", "artist": "", "title": "", "result": None,
+            "rendered": -1, "stopping": False,
+            # time.monotonic() timestamp of when the *current phase*
+            # started - not wall-clock time, since a system clock change
+            # mid-run shouldn't skew the estimate. Used by update_progress()
+            # below for a live countdown; None means "no phase running, or
+            # too early in one to estimate yet."
+            "phase_started_at": None,
         }
-
-        tracks = group_by_track(genre_plan, mood_plan_, charts_plan, metadata_plan)
-
-        # {track_id: reason} for every track Charts (or Mood/Theme)
-        # scanned but had nothing new to propose for - see
-        # charts_plan.py's/mood_plan.py's own plan_track() for what
-        # populates these and why. Only ever rendered for a track
-        # that's already showing for some other reason (another
-        # action's real candidates) - a track with nothing from any
-        # action still doesn't show up at all, same as before either
-        # existed.
-        charts_no_match = {r["track_id"]: r["reason"] for r in (charts_plan or {}).get("no_match", [])}
-        mood_no_match = {r["track_id"]: r["reason"] for r in (mood_plan_ or {}).get("no_match", [])}
-        # Tracks whose Album/Year check never happened because MusicBrainz
-        # couldn't be reached (as opposed to checked-and-fine) - see
-        # metadata_plan.py. Same only-shown-if-already-visible rule.
-        metadata_failed = {r["track_id"] for r in (metadata_plan or {}).get("lookup_failed", [])}
-
-        # Ensure every row currently in the plan has a checked-default
-        # (pre-checked for auto rows, unchecked otherwise) regardless of
-        # which page it'll land on - a row on page 4 that the DJ never
-        # scrolls to still needs to count as pre-checked for Save
-        # Decisions, the same as it would if pagination didn't exist.
-        # setdefault only writes a value the first time a key is seen,
-        # so an already-answered checkbox (checked, unchecked, or a
-        # category picked) is never reset back to its default just
-        # because the page holding it got rebuilt. Also prunes both
-        # dicts down to keys that still exist - a full regenerate or a
-        # completed save both remove rows, and their leftover checked/
-        # category state should go with them rather than linger forever.
-        valid_keys = set()
-        for track_id, info in tracks.items():
-            for row in info["rows"]:
-                key = (track_id, row["kind"], row["tag"])
-                valid_keys.add(key)
-                state["checked"].setdefault(key, row.get("is_auto", False))
-        for d in (state["checked"], state["category_choice"]):
-            for key in list(d):
-                if key not in valid_keys:
-                    del d[key]
-        for key in list(state["metadata_values"]):
-            if (key[0], "metadata", key[1]) not in valid_keys:
-                del state["metadata_values"][key]
-        state["expanded_tracks"] &= tracks.keys()
-
-        # DJ edits of the same song (e.g. "Promiscuous (Intro Clean)" /
-        # "Promiscuous (Quick Hit Clean)") - see find_sibling_edits()'s
-        # own docstring. Genre/Subgenre only, never Mood/Theme: real
-        # testing on two edits of the same song found genre stayed
-        # essentially consistent between them, while mood-adjacent tags
-        # (a spoken intro reading as "Ballad"/"Vocal") genuinely
-        # differed - mood is edit-sensitive in a way genre isn't.
-        #
-        # Deliberately NOT a live binding - an earlier version of this
-        # auto-mirrored every check/uncheck bidirectionally between
-        # siblings, which turned out to have two real problems in
-        # practice: no visibility into which edits a track was actually
-        # linked to beyond a bare count, and no way to let one edit
-        # genuinely differ from its sibling without the live link
-        # fighting you. render_rows() below instead shows each
-        # sibling's real title and offers a one-time "Copy checked
-        # genre tags from..." action - pulls whatever's already checked
-        # on the named sibling into this track once, same "only where
-        # this track's own lookup also proposed it as a candidate" rule
-        # as before, but nothing stays linked afterward. Unchecking
-        # something later never cascades anywhere. Pulling rather than
-        # pushing matches how a DJ actually works the list: finish one
-        # edit, move to the next one (its sibling, right below it once
-        # sorted), and grab what's already settled instead of scrolling
-        # back up to the edit worked a minute ago.
-        siblings_by_track = find_sibling_edits(tracks)
-
-        def metadata_final_value(row: dict):
-            """What would be written for this Metadata row: the typed/
-            edited value if there is one, else the suggestion."""
-            return state["metadata_values"].get((row["track_id"], row["field"]), row["new"])
+        stop_event = threading.Event()
 
         with ui.row().classes("items-center gap-2"):
+            scan_mode_select = ui.select(
+                {"all": "Whole library", "recent": "Most recently added", "incoming": "Incoming", "track": "Single track"},
+                # Tags scans the whole library by default (resumable); Metadata
+                # asks MusicBrainz per track, so it starts on Incoming.
+                value="all" if has_tags else "incoming",
+                label="scan",
+            ).classes("w-48")
+            limit_input = ui.number(label="count (optional)", min=1).classes("w-40")
+            track_picker = ui.select(
+                track_options, label="track", with_input=True,
+            ).props("dense outlined").classes("w-96")
+            track_picker.visible = False
+            generate_button = ui.button("Generate Plan")
+            stop_button = ui.button("Stop", icon="stop", color="negative")
+            stop_button.visible = False
+
+        hints = dict(scan_mode_hints)
+        if not has_tags:
+            hints["all"] = (
+                "A whole-library scan asks MusicBrainz about every track (~1/second), so it needs a count."
+            )
+        scan_mode_hint = ui.label(hints[scan_mode_select.value]).classes("text-xs text-gray-500")
+        if track_options_error:
+            track_picker_error = ui.label(
+                f"Couldn't load your track list at startup ({track_options_error}) - "
+                f"make sure Lexicon is open, then restart Track Record to use this."
+            ).classes("text-xs text-red-600")
+            track_picker_error.visible = False
+
+        def on_scan_mode_change(e) -> None:
+            scan_mode_hint.set_text(hints[e.value])
+            limit_input.visible = e.value != "track"
+            track_picker.visible = e.value == "track" and not track_options_error
+            if track_options_error:
+                track_picker_error.visible = e.value == "track"
+            scan_progress_caption.refresh()
+
+        scan_mode_select.on_value_change(on_scan_mode_change)
+
+        if has_tags:
+            with ui.row().classes("items-center gap-4"):
+                ui.label("Include:").classes("text-sm text-gray-500")
+                genre_enabled_checkbox = ui.checkbox("Genre / Subgenre", value=True).props("dense")
+                mood_enabled_checkbox = ui.checkbox("Mood / Theme", value=True).props("dense")
+                # No per-source checkbox row for Charts, same as Mood/Theme -
+                # just the one source (billboard-tag's own chart-cache match),
+                # nothing yet to toggle between.
+                charts_enabled_checkbox = ui.checkbox("Charts", value=True).props("dense")
+                genre_enabled_checkbox.on_value_change(lambda: scan_progress_caption.refresh())
+                mood_enabled_checkbox.on_value_change(lambda: scan_progress_caption.refresh())
+                charts_enabled_checkbox.on_value_change(lambda: scan_progress_caption.refresh())
+
+            # Which Genre/Subgenre fetch sources actually run - unchecking one
+            # skips it entirely for the run, not just down-weights it (that's
+            # still source_weights.yaml's job). Useful on its own: the two audio
+            # models are by far the slowest part of a run (local inference per
+            # track), so a metadata-only pass with both off is a much faster way
+            # to sanity-check Discogs coverage. Only meaningful (and only shown)
+            # when Genre/Subgenre itself is checked above - Mood/Theme has just
+            # the one source, nothing yet to toggle. MusicBrainz was a source
+            # here through 2026-08-07 - dropped (see plan.py) after consistently
+            # disappointing suggestions; audio_model_genre_effnet took its slot,
+            # a second, architecturally-independent audio model rather than a
+            # second web lookup.
+            SOURCE_LABELS = {
+                "discogs": "Discogs",
+                "audio_model": "Audio Model (discogs-maest)",
+                "audio_model_genre_effnet": "Audio Model (genre_discogs400)",
+            }
+            with ui.row().classes("items-center gap-4") as source_row:
+                ui.label("Genre/Subgenre sources:").classes("text-sm text-gray-500")
+                source_checkboxes = {
+                    name: ui.checkbox(label, value=True).props("dense")
+                    for name, label in SOURCE_LABELS.items()
+                }
+            source_row.bind_visibility_from(genre_enabled_checkbox, "value")
+        else:
+            # The Metadata tab has no include/source options: it only does
+            # Album / Year / Genre fixes. It *replaces* values rather than
+            # adding tags, asks MusicBrainz about each track (~1/second), and
+            # is meant for Incoming / recent scans, not a whole-library pass.
+            source_checkboxes = {}
             ui.label(
-                f"{len(tracks)} track(s) with proposals - high-confidence tags are pre-checked, review the rest. "
-                "Apply one track from its own panel, or Apply all at the bottom."
-            ).classes("text-gray-500")
+                "Finds placeholder or compilation albums, wrong years and junk genres, and proposes "
+                "the original album/year (checked against MusicBrainz, iTunes, Discogs and TheAudioDB) "
+                "and the artist's usual genre. Nothing is pre-checked; you review, edit and apply each fix."
+            ).classes("text-sm text-gray-500")
 
-        # Pagination - at real-library scale (thousands of tracks) every
-        # track's expansion showing up at once, even collapsed, was
-        # measured at 500K+ DOM nodes and 20+ seconds just to build the
-        # element tree for 2,000 synthetic tracks before a page-size
-        # limit existed. Slicing to one page's worth of track shells is
-        # the actual fix for that; row content is also deferred until a
-        # track is opened (see build_track_content below) so even a full
-        # page of collapsed tracks stays cheap.
-        sorted_tracks = sorted(tracks.items(), key=lambda kv: ((kv[1]["artist"] or ""), kv[1]["title"] or ""))
-        page_size = state["page_size"]
-        total_pages = max(1, -(-len(sorted_tracks) // page_size))  # ceil div
-        state["page"] = max(1, min(state["page"], total_pages))
-        start = (state["page"] - 1) * page_size
-        page_tracks = sorted_tracks[start:start + page_size]
-
-        with ui.row().classes("items-center gap-3"):
-            def on_page_size_change(e) -> None:
-                state["page_size"] = e.value
-                state["page"] = 1
-                review_section.refresh()
-
-            ui.select(PAGE_SIZE_OPTIONS, value=page_size, label="tracks per page").props("dense").classes(
-                "w-32"
-            ).on_value_change(on_page_size_change)
-
-            if total_pages > 1:
-                def on_page_change(e) -> None:
-                    state["page"] = e.value
-                    review_section.refresh()
-
-                ui.pagination(1, total_pages, value=state["page"], direction_links=True, on_change=on_page_change)
-                ui.label(f"tracks {start + 1}-{min(start + page_size, len(sorted_tracks))} of {len(sorted_tracks)}").classes(
-                    "text-xs text-gray-500"
-                )
-
-        def render_rows(rows: list[dict], select_all_label: str) -> None:
-            """One kind's sub-group within a track's expansion - its
-            own heading, its own "select all", its own confidence-
-            sorted rows. Shared by both kinds; only the row data and
-            label differ."""
-            rows = sorted(rows, key=lambda r: -r["confidence"])
-            kind = rows[0]["kind"]
-            track_id = rows[0]["track_id"]
-
-            def toggle_sub(e, rows=rows, kind=kind) -> None:
-                for row in rows:
-                    state["checked"][(row["track_id"], kind, row["tag"])] = e.value
-                review_section.refresh()
-
-            ui.label(KIND_LABELS[kind]).classes("text-xs font-bold text-gray-500 uppercase mt-2")
-            with ui.row().classes("items-center gap-2 px-2 py-1 mb-1 bg-gray-50 dark:bg-gray-800 rounded"):
-                ui.checkbox(select_all_label, value=False, on_change=toggle_sub).props("dense")
-
-                sibling_ids = siblings_by_track.get(track_id, ()) if kind == "genre" else ()
-                # One button per sibling, each pulling from that one
-                # sibling specifically - not a single button pulling
-                # from all of them merged together, so which edit a
-                # given check actually came from stays visible (the
-                # button names it) rather than blurring into "some
-                # sibling, somewhere." Almost always exactly one sibling
-                # in practice; this only matters when a song has three+
-                # DJ edits in the library at once.
-                for sibling_id in sibling_ids:
-                    sibling_title = tracks[sibling_id]["title"]
-                    sibling_has_checked = any(
-                        state["checked"].get((sibling_id, "genre", row["tag"]))
-                        for row in tracks[sibling_id]["rows"] if row["kind"] == "genre"
-                    )
-
-                    def copy_from_sibling(sibling_id=sibling_id, sibling_title=sibling_title, track_id=track_id) -> None:
-                        donor_checked_tags = [
-                            row["tag"] for row in tracks[sibling_id]["rows"]
-                            if row["kind"] == "genre" and state["checked"].get((sibling_id, "genre", row["tag"]))
-                        ]
-                        if not donor_checked_tags:
-                            notify(
-                                f"\"{sibling_title}\" has no genre tags checked yet - check some there first",
-                                type="warning",
-                            )
-                            return
-                        copied = 0
-                        for tag in donor_checked_tags:
-                            key = (track_id, "genre", tag)
-                            # Only where this track's own audio/catalog
-                            # lookup already proposed this exact tag as a
-                            # candidate - never invents one it didn't
-                            # earn. A one-time copy, not a live link:
-                            # nothing here keeps watching for future
-                            # changes on either track.
-                            if key in valid_keys and not state["checked"].get(key):
-                                state["checked"][key] = True
-                                copied += 1
-                        if copied:
-                            notify(f"Copied {copied} genre tag(s) from \"{sibling_title}\"", type="positive")
-                        else:
-                            notify(
-                                f"Nothing new to copy from \"{sibling_title}\" - this track either already "
-                                "has those tags checked or never proposed them as candidates",
-                                type="warning",
-                            )
-                        review_section.refresh()
-
-                    copy_btn = ui.button(
-                        f"Copy checked genre tags from \"{sibling_title}\"", on_click=copy_from_sibling
-                    ).props("outline dense size=sm")
-                    if not sibling_has_checked:
-                        copy_btn.tooltip(f"\"{sibling_title}\" has no genre tags checked yet")
-
-            for row in rows:
-                is_auto = row.get("is_auto", False)
-                key = (row["track_id"], kind, row["tag"])
-                with ui.element("div").style(ROW_GRID).classes(
-                    "w-full px-2 py-2 border-b border-gray-100 dark:border-gray-800 "
-                    "hover:bg-gray-50 dark:hover:bg-gray-800/60"
-                    + (" bg-green-50 dark:bg-green-950/30" if is_auto else "")
-                ):
-                    # Pre-checked, not just flagged - a row that already
-                    # cleared its action's auto-include bar shouldn't
-                    # need an extra click on top of the one Save
-                    # Decisions click everything else needs. Still just
-                    # a checkbox: uncheck it like any other if you
-                    # disagree with this one. Reads its initial value
-                    # from state["checked"] (already defaulted above)
-                    # and writes back on every change, rather than being
-                    # the source of truth itself - the checkbox object
-                    # doesn't survive a page turn, the dict does.
-                    cb = ui.checkbox(value=state["checked"][key]).props("dense")
-                    cb.on_value_change(lambda e, key=key: state["checked"].__setitem__(key, e.value))
-
-                    label = row["tag"] + ("  · new" if row["is_new"] else "")
-                    label_classes = "truncate cursor-pointer"
-                    if is_auto:
-                        label_classes += " text-green-700 dark:text-green-400"
-                    tag_label = ui.label(label).classes(label_classes)
-                    tag_label.on("click", lambda e, cb=cb: setattr(cb, "value", not cb.value))
-                    tag_label.tooltip("Click to toggle")
-
-                    if row["is_new"]:
-                        default_category = state["category_choice"].get(key, row.get("suggested_category_id"))
-                        select = ui.select(
-                            category_options,
-                            value=default_category,
-                            label="category",
-                        ).props("dense outlined").classes("w-full")
-                        select.on_value_change(lambda e, key=key: state["category_choice"].__setitem__(key, e.value))
-                    else:
-                        ui.element("div")  # empty grid cell - keeps columns aligned
-
-                    ui.linear_progress(value=row["confidence"], show_value=False).classes("w-full")
-                    ui.label(f"{row['confidence']:.0%}").classes("text-sm text-right")
-
-                    # Same grid cell serves either badge - a row is
-                    # never both auto-cleared and low-confidence.
-                    if is_auto:
-                        ui.icon("check_circle", color="green").props("size=xs").tooltip(
-                            f"Cleared {KIND_LABELS[kind]}'s auto-include confidence bar "
-                            f"({min_conf_by_kind[kind]:.0%}+) - pre-checked"
-                        )
-                    elif row.get("low_confidence"):
-                        ui.icon("warning", color="orange").props("size=xs").tooltip("Low confidence")
-                    else:
-                        ui.element("div")
-
-                    with ui.button(icon="more_vert").props("flat round dense size=sm"):
-                        with ui.menu():
-                            for src in row["sources"]:
-                                text = f"{src['source']}: {src.get('note') or ''}"
-                                item = ui.menu_item(text)
-                                if src.get("url"):
-                                    item.on("click", lambda url=src["url"]: ui.navigate.to(url, new_tab=True))
-
-        def render_metadata_rows(rows: list[dict]) -> None:
-            """A track's Album / Year / Genre fixes: old value struck
-            through -> an editable box holding the suggestion. Unlike tag
-            rows there's no confidence bar and nothing is pre-checked
-            (these overwrite what's there); typing into a box checks its
-            row. A row with no suggestion starts with an empty box and
-            can't be applied until something is typed."""
-            field_order = {"albumTitle": 0, "year": 1, "genre": 2}
-            rows = sorted(rows, key=lambda r: field_order.get(r["field"], 9))
-            ui.label(KIND_LABELS["metadata"]).classes("text-xs font-bold text-gray-500 uppercase mt-2")
-            for row in rows:
-                key = (row["track_id"], "metadata", row["tag"])
-                value_key = (row["track_id"], row["field"])
-                old_text = str(row["old"]) if row["old"] not in (None, "") else "(empty)"
-                with ui.row().classes(
-                    "w-full items-center gap-3 px-2 py-2 border-b border-gray-100 dark:border-gray-800 no-wrap"
-                ):
-                    cb = ui.checkbox(value=state["checked"][key]).props("dense")
-                    cb.on_value_change(lambda e, key=key: state["checked"].__setitem__(key, e.value))
-                    ui.label(metadata_plan_module.FIELD_LABELS[row["field"]]).classes("w-12 text-sm font-medium")
-                    old_label = ui.label(old_text).classes("text-sm text-gray-400 line-through truncate w-56 shrink-0")
-                    # Full-text popover only where the text is actually cut
-                    # off; the label is a fixed 14rem box, so on a short
-                    # value a tooltip pops up over the empty space beside it.
-                    if len(old_text) > 28:
-                        old_label.tooltip(old_text)
-                    ui.icon("arrow_forward").props("size=xs").classes("text-gray-400 shrink-0")
-                    box = ui.input(
-                        value="" if metadata_final_value(row) is None else str(metadata_final_value(row)),
-                        placeholder="no suggestion - type one",
-                    ).props("dense outlined").classes("flex-grow")
-
-                    def on_edit(e, value_key=value_key, key=key, cb=cb) -> None:
-                        state["metadata_values"][value_key] = e.value
-                        if e.value and not state["checked"].get(key):
-                            cb.value = True
-
-                    box.on_value_change(on_edit)
-                    # Year/Album suggestions three or more sources agree on (the plan
-                    # stores those at 0.85; two-source agreement is 0.65)
-                    # get a quiet green check instead of the grey info
-                    # icon, and only while the box still holds the
-                    # suggestion - once you type something else it's yours.
-                    strong = row["field"] in ("year", "albumTitle") and row["new"] is not None and row["confidence"] >= 0.85
-                    if strong:
-                        tick = ui.icon("verified", color="green").props("size=xs").classes("shrink-0")
-                        tick.tooltip("Strong agreement - three or more sources agree on this")
-                        info_icon = ui.icon("info", color="grey").props("size=xs").classes("shrink-0")
-                        info_icon.tooltip(row["reason"])
-                        info_icon.set_visibility(False)
-
-                        def on_strong_edit(e, row=row, tick=tick, info_icon=info_icon) -> None:
-                            still = str(e.value).strip() == str(row["new"])
-                            tick.set_visibility(still)
-                            info_icon.set_visibility(not still)
-
-                        box.on_value_change(on_strong_edit)
-                    else:
-                        ui.icon("info", color="grey").props("size=xs").classes("shrink-0").tooltip(row["reason"])
-                if row["field"] in ("year", "albumTitle"):
-                    # Visible, not just in the tooltip: which source said
-                    # what is the whole basis for trusting (or not) a year.
-                    strong_row = strong
-                    ui.label(row["reason"]).classes(
-                        "text-xs px-2 pb-1 -mt-1 "
-                        + ("text-green-700 dark:text-green-400" if strong_row else "text-gray-500")
-                    )
-
-        for track_id, info in page_tracks:
-            genre_rows = [r for r in info["rows"] if r["kind"] == "genre"]
-            mood_rows = [r for r in info["rows"] if r["kind"] == "mood"]
-            charts_rows = [r for r in info["rows"] if r["kind"] == "charts"]
-            metadata_rows = [r for r in info["rows"] if r["kind"] == "metadata"]
-            caption_bits = []
-            if metadata_rows:
-                caption_bits.append(f"{len(metadata_rows)} album/year/genre fix(es)")
-            if genre_rows:
-                caption_bits.append(f"{len(genre_rows)} genre")
-            if mood_rows:
-                caption_bits.append(f"{len(mood_rows)} mood")
-            if charts_rows:
-                caption_bits.append(f"{len(charts_rows)} charts")
-            caption = " · ".join(caption_bits) + " candidate(s)"
-
-            no_match_bits = []
-            if not mood_rows and track_id in mood_no_match:
-                no_match_bits.append(f"Mood/Theme: {mood_no_match[track_id]}")
-            if not charts_rows and track_id in charts_no_match:
-                no_match_bits.append(f"Charts: {charts_no_match[track_id]}")
-            if not metadata_rows and track_id in metadata_failed:
-                no_match_bits.append("Album/Year: a year source was unreachable - scan again later")
-            if no_match_bits:
-                # Ran (this track just wasn't sitting on the other
-                # action(s)' candidates alone) and genuinely found
-                # nothing new - say why, rather than a DJ wondering
-                # whether that action is even working. Not folded into
-                # caption_bits above, same reasoning as the sibling-
-                # detection note below - it isn't another "N
-                # candidate(s)" clause.
-                caption += " — " + " — ".join(no_match_bits)
-
-            n_siblings = len(siblings_by_track.get(track_id, ()))
-            if n_siblings:
-                # No live sync to announce anymore (see render_rows'
-                # "Copy checked genre tags from..." button) - just naming
-                # that sibling edit(s) exist and are detected, so it's
-                # obvious why that button showed up rather than a DJ
-                # wondering where it came from. Appended after
-                # " candidate(s)", not folded into caption_bits above,
-                # so it doesn't read as another "N candidate(s)" clause.
-                caption += f" — {n_siblings} sibling edit{'s' if n_siblings != 1 else ''} detected"
-
-            # Lazy render: a collapsed track only ever costs an
-            # expansion shell + one empty container (a couple of DOM
-            # nodes) - its actual candidate rows (the expensive part,
-            # ~7 elements each) are only built the first time it's
-            # opened, not for every track on the page whether you look
-            # at it or not. `built` guards against rebuilding on every
-            # subsequent open/close of the same track.
-            built = {"done": False}
-
-            def populate(
-                container, genre_rows=genre_rows, mood_rows=mood_rows, charts_rows=charts_rows,
-                metadata_rows=metadata_rows, built=built,
-                text=search_text(info["artist"], info["title"]), track_id=track_id,
-            ) -> None:
-                if built["done"]:
-                    return
-                built["done"] = True
-                with container:
-                    # For checking a suggestion yourself: paste into a
-                    # search engine, Wikipedia, Discogs...
-                    # Copied by JS inside the click itself, not by a
-                    # server round trip: a desktop webview only lets a page
-                    # write the clipboard while the user's click is still
-                    # "current", and ui.clipboard.write() (server -> browser)
-                    # can arrive too late and fail without any error. The
-                    # textarea + execCommand path is the fallback for a
-                    # webview that doesn't offer navigator.clipboard.
-                    copy_js = (
-                        "() => {"
-                        f"const t = {json.dumps(text)};"
-                        "const fallback = () => {"
-                        "const a = document.createElement('textarea'); a.value = t;"
-                        "a.style.position = 'fixed'; a.style.opacity = '0'; document.body.appendChild(a);"
-                        "a.select(); try { document.execCommand('copy'); } catch (e) {} a.remove(); };"
-                        "if (navigator.clipboard && navigator.clipboard.writeText) {"
-                        "navigator.clipboard.writeText(t).catch(fallback); } else { fallback(); }"
-                        "emit(); }"
-                    )
-                    if genre_rows:
-                        render_rows(genre_rows, "Select all genre tags for this track")
-                    if mood_rows:
-                        render_rows(mood_rows, "Select all mood tags for this track")
-                    if charts_rows:
-                        render_rows(charts_rows, "Select all chart tags for this track")
-                    if metadata_rows:
-                        render_metadata_rows(metadata_rows)
-                    # Applies only what's checked on THIS track (all four
-                    # kinds), at the bottom so you apply after reviewing the
-                    # rows; "Apply all" at the bottom of the page does every
-                    # track.
-                    # Footer: Copy on the left (to check a doubtful row
-                    # yourself), Apply on the right.
-                    with ui.row().classes("w-full items-center justify-between mt-2 mb-1"):
-                        ui.button("Copy artist - title", icon="content_copy").props(
-                            "flat dense no-caps size=sm"
-                        ).tooltip(text).on(
-                            "click", lambda text=text: notify(f"Copied: {text}"), js_handler=copy_js,
-                        )
-                        ui.button(
-                            "Apply selected metadata to this track", icon="check",
-                            on_click=lambda tid=track_id: save(tid),
-                        ).props("color=primary dense no-caps size=sm")
-
-            # Starts open if it was open before whatever triggered this
-            # render (see state["expanded_tracks"]'s own comment) -
-            # populate it immediately in that case, since there's no
-            # fresh "just opened it" on_value_change event to do that
-            # for us when the expansion is created already-open.
-            was_expanded = track_id in state["expanded_tracks"]
-            expansion = ui.expansion(
-                f"{info['artist']} — {info['title']}", caption=caption, value=was_expanded
-            ).classes("w-full border border-gray-200 dark:border-gray-700 rounded-lg mb-2")
-            with expansion:
-                content = ui.column().classes("w-full gap-0")
-            if was_expanded:
-                populate(content)
-
-            def on_expansion_toggle(e, c=content, p=populate, tid=track_id) -> None:
-                if e.value:
-                    state["expanded_tracks"].add(tid)
-                    p(c)
-                else:
-                    state["expanded_tracks"].discard(tid)
-
-            expansion.on_value_change(on_expansion_toggle)
-
-        async def save(only_track_id=None):
-            """Apply what's checked - for one track if only_track_id is given
-            (its own Apply button), else for every track (Apply all)."""
-            approved = {
-                "genre": {"review": [], "create": []},
-                "mood": {"review": [], "create": []},
-                "charts": {"review": [], "create": []},
-            }
-            skipped_no_category = 0
-            approved_metadata: list[dict] = []
-            skipped_empty_metadata = 0
-            for track_id, info in tracks.items():
-                if only_track_id is not None and track_id != only_track_id:
-                    continue
-                for row in info["rows"]:
-                    key = (track_id, row["kind"], row["tag"])
-                    if not state["checked"].get(key):
-                        continue
-                    if row["kind"] == "metadata":
-                        value = metadata_final_value(row)
-                        if value in (None, "") or not str(value).strip():
-                            skipped_empty_metadata += 1
-                        else:
-                            approved_metadata.append({**row, "new": value})
-                        continue
-                    if row["is_new"]:
-                        category_id = state["category_choice"].get(key, row.get("suggested_category_id"))
-                        if category_id is None:
-                            skipped_no_category += 1
-                            continue
-                        approved[row["kind"]]["create"].append({**row, "category_id": category_id})
-                    else:
-                        approved[row["kind"]]["review"].append(row)
-
-            if not approved_metadata and not any(
-                approved[k][b] for k in ("genre", "mood", "charts") for b in ("review", "create")
-            ):
-                msg = "Nothing checked on this track - nothing to apply" if only_track_id is not None else "Nothing checked - nothing to save"
-                if skipped_no_category:
-                    msg = f"{skipped_no_category} new-tag row(s) checked but no category chosen - pick one first"
-                elif skipped_empty_metadata:
-                    msg = f"{skipped_empty_metadata} album/year/genre row(s) checked but empty - type a value first"
-                notify(msg, type="warning")
-                return
-
-            apply_fns = {
-                "genre": genre_apply.apply_decisions,
-                "mood": mood_apply.apply_decisions,
-                "charts": charts_apply.apply_decisions,
-            }
-            results: dict[str, dict] = {}
-            try:
-                for kind in ("genre", "mood", "charts"):
-                    if approved[kind]["review"] or approved[kind]["create"]:
-                        results[kind] = await run.io_bound(
-                            apply_fns[kind], approved[kind]["review"], approved[kind]["create"]
-                        )
-            except Exception as e:
-                # apply_decisions() itself only raises for something
-                # outside its own per-tag error handling (e.g. Lexicon
-                # unreachable) - without this, that exception would just
-                # die silently server-side and nothing would ever tell
-                # you Apply didn't actually do anything.
-                notify(f"Apply failed: {e}", type="negative")
-                return
-
-            # Album / Year / Genre fixes go through their own apply: it
-            # overwrites rather than merges, re-checks each row against
-            # Lexicon first, logs old values for undo, and verifies after.
-            metadata_result = None
-            if approved_metadata:
+        def get_library_snapshot() -> list[dict] | None:
+            """None (rather than raising) if Lexicon isn't reachable right
+            now - caught directly: this used to call fetch_library()
+            unwrapped, and since scan_progress_caption() runs it on every
+            initial render (default scan mode is "all"), launching the app
+            before Lexicon was open crashed build_ui() itself, not just
+            whatever action actually needed the connection. Cached either
+            way, success or failure, so a still-unreachable Lexicon doesn't
+            retry (and re-fail) on every single refresh."""
+            if state["library_snapshot"] is None and not state.get("library_snapshot_error"):
                 try:
-                    metadata_result = await run.io_bound(metadata_apply.apply_decisions, approved_metadata)
+                    state["library_snapshot"] = lexicon_client.fetch_library()
                 except Exception as e:
-                    notify(f"Applying album/year/genre fixes failed: {e}", type="negative")
+                    state["library_snapshot_error"] = str(e)
+            return state["library_snapshot"]
 
-            # Count unique tracks, not len(entries) summed across kinds -
-            # a track that got both a genre tag and a mood tag in the
-            # same save produces one entry in each result, which would
-            # double-count it as "2 tracks" rather than the 1 it is.
-            touched_tracks = {e["track_id"] for r in results.values() for e in r["entries"]}
-            n_tags = sum(len(e["tags_added"]) for r in results.values() for e in r["entries"])
-            failed_creates_all = [f for r in results.values() for f in r["failed_creates"]]
-            # Distinct from failed_creates_all: a tag that already
-            # exists (or just got created above) but that Lexicon then
-            # refused to actually attach to a track - see apply.py's
-            # _merge_rows docstring. Used to be swallowed entirely (a
-            # bare print() server-side, nothing telling the DJ or this
-            # screen it happened at all) - a row like that stayed
-            # checked forever with zero explanation, which is exactly
-            # what a real DJ hit.
-            failed_writes_all = [f for r in results.values() for f in r["failed"]]
-            msg_parts: list[str] = []
-            any_write_failed = bool(failed_creates_all or failed_writes_all)
-            if results or skipped_no_category:
-                msg = f"Applied {n_tags} tag(s) across {len(touched_tracks)} track(s)"
-                if skipped_no_category:
-                    msg += f" - skipped {skipped_no_category} new-tag row(s) with no category chosen"
-                if failed_creates_all:
-                    names = ", ".join(f"'{f['tag']}' ({f['error']})" for f in failed_creates_all)
-                    msg += f" - failed to create: {names}"
-                if failed_writes_all:
-                    names = ", ".join(f"{f['artist']} — {f['title']} ({f['error']})" for f in failed_writes_all)
-                    msg += f" - failed to write: {names}"
-                msg_parts.append(msg)
-            if metadata_result is not None:
-                n_fields = sum(len(e["changes"]) for e in metadata_result["entries"])
-                meta_msg = f"Fixed {n_fields} album/year/genre value(s) across {len(metadata_result['entries'])} track(s)"
-                if metadata_result["entries"]:
-                    meta_msg += " (old values saved - undo with: python metadata_apply.py --undo)"
-                if metadata_result["failed"]:
-                    names = "; ".join(
-                        f"{f['artist']} — {f['title']} ({', '.join(f['fields'])}: {f['error']})"
-                        for f in metadata_result["failed"]
-                    )
-                    meta_msg += f" - not written: {names}"
-                    any_write_failed = True
-                msg_parts.append(meta_msg)
-            if skipped_empty_metadata:
-                msg_parts.append(f"skipped {skipped_empty_metadata} album/year/genre row(s) with nothing typed")
-            notify(" | ".join(msg_parts), type="positive" if not any_write_failed else "warning")
-
-            # Drop whatever's now correctly reflected in Lexicon from
-            # the in-memory plans - otherwise those rows sit there
-            # still checked, the review screen keeps showing tags that
-            # already made it to Lexicon (or were already there before
-            # this save), and generate()'s "you have unsaved checked
-            # rows" guard falsely trips on a plan that was, in fact,
-            # fully resolved. resolved_pairs (not just entries' own
-            # tags_added) covers both a freshly-written tag and one
-            # that turned out to already be on the track - either way,
-            # nothing about that row still needs a decision. Rows
-            # checked but skipped (no category), or belonging to a
-            # track apply.py's _merge_rows reported as failed, are
-            # deliberately left in place, still checked - those
-            # genuinely still need a decision or a retry.
-            plans = {"genre": state["genre_plan"], "mood": state["mood_plan"], "charts": state["charts_plan"]}
-            # Same paths group_by_track()'s callers already load from at
-            # startup - see PLAN_FILE section below. Writing the pruned
-            # plan back here (not just mutating the in-memory dict) is
-            # what actually makes an apply durable: without it, only
-            # *this* browser session's memory ever reflected the prune,
-            # and NiceGUI's own reconnect_timeout (see ui.run() below)
-            # means any real disconnect - a DJ stepping away for a few
-            # minutes, a restart, a crash - forces a brand new build_ui()
-            # that re-reads these files fresh. Confirmed directly: a real
-            # DJ applied 221 tags, stepped away ~5-10 minutes, and came
-            # back to the exact same 221 tags showing as still-unsaved -
-            # the file on disk had never changed, so the fresh session
-            # had no way to know they were already done.
-            plan_files = {"genre": GENRE_PLAN_FILE, "mood": MOOD_PLAN_FILE, "charts": CHARTS_PLAN_FILE}
-            changed = False
-            for kind, result in results.items():
-                plan = plans[kind]
-                if not plan:
-                    continue
-                resolved_pairs = result["resolved_pairs"]
-                if not resolved_pairs:
-                    continue
-                changed = True
-                for bucket in ("auto", "review", "create"):
-                    plan[bucket] = [r for r in plan.get(bucket, []) if (r["track_id"], r["tag"]) not in resolved_pairs]
-                plan_files[kind].write_text(json.dumps(plan, indent=1))
-            if metadata_result is not None and metadata_result["resolved_pairs"] and state["metadata_plan"]:
-                changed = True
-                plan = state["metadata_plan"]
-                plan["review"] = [
-                    r for r in plan.get("review", []) if (r["track_id"], r["field"]) not in metadata_result["resolved_pairs"]
-                ]
-                METADATA_PLAN_FILE.write_text(json.dumps(plan, indent=1))
-            if changed:
-                review_section.refresh()
-
-        ui.button("Apply all", on_click=lambda: save()).props("color=primary").classes("mt-4")
-
-    review_section()
-
-    async def generate():
-        include_genre = genre_enabled_checkbox.value
-        include_mood = mood_enabled_checkbox.value
-        include_charts = charts_enabled_checkbox.value
-        include_metadata = metadata_enabled_checkbox.value
-        if not include_genre and not include_mood and not include_charts and not include_metadata:
-            notify("Turn on at least one of Genre/Subgenre, Mood/Theme, Charts or Album/Year/Genre fixes before generating", type="warning")
-            return
-
-        # Album/Year asks MusicBrainz about every track, ~1 per second.
-        # A whole-library scan with no cap would run for the better part
-        # of an hour - so it has to be asked for deliberately, with a
-        # count, rather than falling out of the default scan mode.
-        if (
-            include_metadata and scan_mode_select.value == "all"
-            and not (limit_input.value and int(limit_input.value) > 0)
-        ):
-            include_metadata = False
-            notify(
-                "Album / Year / Genre fixes skipped: a whole-library scan would query MusicBrainz for every "
-                "track (~1/second). Pick Incoming or Most recently added, or set a count.",
-                type="warning",
-            )
-            if not (include_genre or include_mood or include_charts):
-                return
-
-        enabled_sources = {name for name, cb in source_checkboxes.items() if cb.value}
-        if include_genre and not enabled_sources:
-            notify(
-                "Turn at least one Genre/Subgenre source back on, or turn off Genre/Subgenre",
-                type="warning",
-            )
-            return
-
-        if scan_mode_select.value == "track" and track_picker.value is None:
-            notify("Search for and pick a track first", type="warning")
-            return
-
-        checked = sum(1 for v in state["checked"].values() if v)
-        if checked:
+        async def reset_scan_progress(action: str, label: str) -> None:
             with ui.dialog() as confirm_dialog, ui.card():
                 ui.label(
-                    f"{checked} checked tag(s) haven't been saved yet. "
-                    f"Generating a new plan will discard them - they won't "
-                    f"be written anywhere."
+                    f"Reset scan progress for {label}? The next whole-library scan "
+                    f"will start over from the beginning instead of continuing where "
+                    f"it left off. Tags already applied are untouched - nothing gets "
+                    f"un-tagged."
                 )
                 with ui.row().classes("w-full justify-end gap-2 mt-2"):
                     ui.button("Cancel", on_click=lambda: confirm_dialog.submit("cancel")).props("flat")
                     ui.button(
-                        "Discard and generate", color="negative",
+                        "Reset", color="negative",
                         on_click=lambda: confirm_dialog.submit("continue"),
                     )
             if await confirm_dialog != "continue":
                 return
+            scan_progress.reset(action)
+            notify(f"Scan progress reset for {label} - the next whole-library scan starts from the beginning")
+            scan_progress_caption.refresh()
 
-            # Confirming "Discard and generate" should actually discard
-            # them right away, not just schedule a replacement that
-            # only shows up once the new run finishes - otherwise the
-            # stale list (checkboxes, expansions, everything) keeps
-            # sitting on screen for the whole run, which reads as if
-            # nothing was discarded at all. Only clears whichever
-            # action(s) are about to be regenerated - matches
-            # generate()'s own rule elsewhere that an action left
-            # unchecked this run keeps its existing plan untouched.
-            if include_genre:
-                state["genre_plan"] = None
-            if include_mood:
-                state["mood_plan"] = None
-            if include_charts:
-                state["charts_plan"] = None
-            if include_metadata:
-                state["metadata_plan"] = None
-                state["metadata_values"].clear()
-            review_section.refresh()
+        # Only meaningful for "Whole library" - "Most recently added" is
+        # already a moving window and "Incoming" self-narrows as tracks
+        # leave that bin, so neither has an analogous saved position (see
+        # scan_progress.py). Shown per enabled action, since Genre/Subgenre
+        # and Mood/Theme scans track their own separate positions and a DJ
+        # might only be running one of them right now. Charts deliberately
+        # has no entry here at all - scan_progress.py's ACTIONS only ever
+        # covers "genre"/"mood" (see charts_plan.py's own docstring on why
+        # a saved position isn't worth it for an in-memory chart-cache
+        # lookup), so there's no cursor to show even when Charts is on.
+        @ui.refreshable
+        def scan_progress_caption() -> None:
+            # Saved scan positions only exist for the Genre/Mood scans.
+            if not has_tags or scan_mode_select.value != "all":
+                return
+            actions = [
+                ("genre", "Genre/Subgenre", genre_enabled_checkbox.value),
+                ("mood", "Mood/Theme", mood_enabled_checkbox.value),
+            ]
+            if not any(enabled for _, _, enabled in actions):
+                return
+            snapshot = get_library_snapshot()
+            if snapshot is None:
+                ui.label(
+                    f"Couldn't reach Lexicon to check scan progress ({state['library_snapshot_error']})"
+                ).classes("text-xs text-red-600")
+                return
+            total = len(snapshot)
+            for action, label, enabled in actions:
+                if not enabled:
+                    continue
+                cursor = scan_progress.get_cursor(action)
+                scanned = sum(1 for t in snapshot if t["id"] <= cursor) if cursor is not None else 0
+                caught_up = " (fully caught up)" if total and scanned >= total else ""
+                with ui.row().classes("items-center gap-2"):
+                    ui.label(f"{label}: {scanned:,} of {total:,} tracks scanned{caught_up}").classes(
+                        "text-xs text-gray-500"
+                    )
+                    if cursor is not None:
+                        ui.button(
+                            "Reset", on_click=lambda a=action, l=label: reset_scan_progress(a, l)
+                        ).props("flat dense size=sm color=grey")
 
-        stop_event.clear()
-        generate_button.disable()
-        stop_button.visible = True
-        stop_button.enable()
-        progress_bar.visible = True
-        progress.update(
-            current=0, total=0, phase="", artist="", title="", result=None,
-            rendered=-1, stopping=False, phase_started_at=None,
-        )
-        preview_container.clear()
-        progress_label.text = "starting..."
+        scan_progress_caption()
 
-        def on_track_planned(i, total, track, result):
-            progress.update(
-                current=i, total=total,
-                artist=track.get("artist") or "", title=track.get("title") or "",
-                result=result,
+        progress_label = ui.label("").classes("text-gray-500")
+        progress_bar = ui.linear_progress(value=0, show_value=False).classes("w-64")
+        progress_bar.visible = False
+        preview_container = ui.column().classes("gap-0")
+
+        _KIND_CLASSES = {
+            "AUTO": "text-green-600",
+            "REVIEW": "text-gray-400",
+            "REVIEW (low confidence)": "text-orange-400",
+            "CREATE": "text-blue-400",
+        }
+
+        def render_preview(result: dict) -> None:
+            preview_container.clear()
+            with preview_container:
+                for row in result["review"]:
+                    if "field" in row:  # a Metadata fix, not a tag
+                        new = row["new"] if row["new"] is not None else "(type one)"
+                        ui.label(
+                            f"FIX  {metadata_plan_module.FIELD_LABELS[row['field']]}: {row['old']} → {new}"
+                        ).classes("text-sm text-blue-500")
+                for row in result["auto"]:
+                    kind = "AUTO"
+                    ui.label(f"{kind}  {row['tag']}  ({row['confidence']:.0%})").classes(f"text-sm {_KIND_CLASSES[kind]}")
+                for row in result["review"]:
+                    if "field" in row:
+                        continue
+                    kind = "REVIEW (low confidence)" if row.get("low_confidence") else "REVIEW"
+                    ui.label(f"{kind}  {row['tag']}  ({row['confidence']:.0%})").classes(f"text-sm {_KIND_CLASSES[kind]}")
+                for row in result["create"]:
+                    kind = "CREATE"
+                    ui.label(f"{kind}  {row['tag']}  ({row['confidence']:.0%}) - new tag").classes(f"text-sm {_KIND_CLASSES[kind]}")
+
+        def update_progress() -> None:
+            if not progress["total"]:
+                return
+            suffix = "  (stopping after this track...)" if progress["stopping"] else ""
+            eta = ""
+            # Needs at least one finished track in this phase to have any
+            # real per-track timing to extrapolate from - before that,
+            # showing a guess (e.g. off the very first track's cost alone,
+            # which often eats extra one-time overhead like a model's first
+            # load) would read as confident when it isn't. Re-anchored off
+            # the phase's own start time and recomputed every tick (this
+            # runs on the same 0.3s ui.timer as everything else here), not
+            # just when a new track finishes, so it actually ticks down
+            # smoothly like a countdown rather than jumping once per track.
+            if progress["current"] > 0 and progress["phase_started_at"] is not None:
+                elapsed = time.monotonic() - progress["phase_started_at"]
+                avg_per_track = elapsed / progress["current"]
+                remaining = avg_per_track * progress["total"] - elapsed
+                if remaining > 0:
+                    eta = f"  · ~{_format_duration(remaining)} left"
+            progress_label.text = (
+                f"[{progress['phase']} {progress['current']}/{progress['total']}] "
+                f"{progress['artist']} — {progress['title']}{suffix}{eta}"
             )
+            progress_bar.value = progress["current"] / progress["total"]
+            # Only redraw the preview when a new track's result has actually
+            # arrived - not every timer tick - so it reads as "this track's
+            # findings", replaced by the next track's, not a flicker.
+            if progress["result"] is not None and progress["rendered"] != progress["current"]:
+                progress["rendered"] = progress["current"]
+                render_preview(progress["result"])
 
-        scan_mode = scan_mode_select.value
-        # "track" is a GUI-only concept - plan.py/mood_plan.py's own
-        # scan_mode only ever means which *pool* to fetch from
-        # ("all"/"recent"/"incoming"); a single track is that same
-        # "all" pool narrowed down by the existing track_id param
-        # (already built for the CLI's own --track-id - see plan.py's
-        # docstring), not a fourth pool of its own. limit doesn't mean
-        # anything for one already-identified track either.
-        picked_track_id = track_picker.value if scan_mode == "track" else None
-        backend_scan_mode = "all" if scan_mode == "track" else scan_mode
-        limit = int(limit_input.value) if limit_input.value and scan_mode != "track" else None
+        ui.timer(0.3, update_progress)
 
-        new_genre_plan = state.get("genre_plan")
-        new_mood_plan = state.get("mood_plan")
-        new_charts_plan = state.get("charts_plan")
-        new_metadata_plan = state.get("metadata_plan")
-        any_failed = False
-        stopped = False
+        @ui.refreshable
+        def review_section() -> None:
+            genre_plan = state["genre_plan"]
+            mood_plan_ = state["mood_plan"]
+            charts_plan = state["charts_plan"]
+            metadata_plan = state["metadata_plan"]
 
-        # Only "Whole library" has a saved position to resume from at
-        # all (see scan_progress.py) - None here means "start from the
-        # beginning", same as before this existed, for "recent"/
-        # "incoming"/"track" or a first-ever whole-library run. Charts
-        # never resumes regardless of scan_mode - see charts_plan.py's
-        # own docstring on why a saved position isn't worth it there.
-        resuming = scan_mode == "all"
+            if not genre_plan and not mood_plan_ and not charts_plan and not metadata_plan:
+                ui.label("No plan yet - click Generate Plan above.").classes("text-gray-500")
+                return
 
-        if include_genre:
-            progress.update(phase="Genre", current=0, total=0, rendered=-1, phase_started_at=time.monotonic())
-            try:
-                new_genre_plan = await run.io_bound(
-                    genre_plan_module.generate_plan,
-                    limit=limit,
-                    scan_mode=backend_scan_mode,
-                    track_id=picked_track_id,
-                    enabled_sources=enabled_sources,
-                    on_track_planned=on_track_planned,
-                    should_stop=stop_event.is_set,
-                    since_track_id=scan_progress.get_cursor("genre") if resuming else None,
-                )
-                if new_genre_plan.get("stopped_early"):
-                    stopped = True
-                if resuming:
-                    # Advances only as far as this run actually got -
-                    # last_scanned_track_id is None (a no-op) if a stop
-                    # landed before the first track finished.
-                    scan_progress.advance("genre", new_genre_plan.get("last_scanned_track_id"))
-            except Exception as e:
-                notify(f"Genre/Subgenre plan generation failed: {e}", type="negative")
-                any_failed = True
+            categories = lexicon_client.fetch_categories()
+            category_options = {c["id"]: c["label"] for c in categories}
+            min_conf_by_kind = {
+                "genre": genre_weights.get("auto_include", {}).get("min_confidence", 1.0),
+                "mood": mood_weights.get("auto_include", {}).get("min_confidence", 1.0),
+                "charts": charts_weights.get("auto_include", {}).get("min_confidence", 1.0),
+            }
 
-        if include_mood:
-            if stop_event.is_set():
-                # Genre phase (run first) already saw a stop request -
-                # the mood phase never starts at all, rather than
-                # kicking off a second scan after the DJ already asked
-                # to stop.
-                stopped = True
-            else:
-                progress.update(phase="Mood", current=0, total=0, rendered=-1, phase_started_at=time.monotonic())
+            tracks = group_by_track(genre_plan, mood_plan_, charts_plan, metadata_plan)
+
+            # {track_id: reason} for every track Charts (or Mood/Theme)
+            # scanned but had nothing new to propose for - see
+            # charts_plan.py's/mood_plan.py's own plan_track() for what
+            # populates these and why. Only ever rendered for a track
+            # that's already showing for some other reason (another
+            # action's real candidates) - a track with nothing from any
+            # action still doesn't show up at all, same as before either
+            # existed.
+            charts_no_match = {r["track_id"]: r["reason"] for r in (charts_plan or {}).get("no_match", [])}
+            mood_no_match = {r["track_id"]: r["reason"] for r in (mood_plan_ or {}).get("no_match", [])}
+            # Tracks whose Album/Year check never happened because MusicBrainz
+            # couldn't be reached (as opposed to checked-and-fine) - see
+            # metadata_plan.py. Same only-shown-if-already-visible rule.
+            metadata_failed = {r["track_id"] for r in (metadata_plan or {}).get("lookup_failed", [])}
+
+            # Ensure every row currently in the plan has a checked-default
+            # (pre-checked for auto rows, unchecked otherwise) regardless of
+            # which page it'll land on - a row on page 4 that the DJ never
+            # scrolls to still needs to count as pre-checked for Save
+            # Decisions, the same as it would if pagination didn't exist.
+            # setdefault only writes a value the first time a key is seen,
+            # so an already-answered checkbox (checked, unchecked, or a
+            # category picked) is never reset back to its default just
+            # because the page holding it got rebuilt. Also prunes both
+            # dicts down to keys that still exist - a full regenerate or a
+            # completed save both remove rows, and their leftover checked/
+            # category state should go with them rather than linger forever.
+            valid_keys = set()
+            for track_id, info in tracks.items():
+                for row in info["rows"]:
+                    key = (track_id, row["kind"], row["tag"])
+                    valid_keys.add(key)
+                    state["checked"].setdefault(key, row.get("is_auto", False))
+            for d in (state["checked"], state["category_choice"]):
+                for key in list(d):
+                    if key not in valid_keys:
+                        del d[key]
+            for key in list(state["metadata_values"]):
+                if (key[0], "metadata", key[1]) not in valid_keys:
+                    del state["metadata_values"][key]
+            state["expanded_tracks"] &= tracks.keys()
+
+            # DJ edits of the same song (e.g. "Promiscuous (Intro Clean)" /
+            # "Promiscuous (Quick Hit Clean)") - see find_sibling_edits()'s
+            # own docstring. Genre/Subgenre only, never Mood/Theme: real
+            # testing on two edits of the same song found genre stayed
+            # essentially consistent between them, while mood-adjacent tags
+            # (a spoken intro reading as "Ballad"/"Vocal") genuinely
+            # differed - mood is edit-sensitive in a way genre isn't.
+            #
+            # Deliberately NOT a live binding - an earlier version of this
+            # auto-mirrored every check/uncheck bidirectionally between
+            # siblings, which turned out to have two real problems in
+            # practice: no visibility into which edits a track was actually
+            # linked to beyond a bare count, and no way to let one edit
+            # genuinely differ from its sibling without the live link
+            # fighting you. render_rows() below instead shows each
+            # sibling's real title and offers a one-time "Copy checked
+            # genre tags from..." action - pulls whatever's already checked
+            # on the named sibling into this track once, same "only where
+            # this track's own lookup also proposed it as a candidate" rule
+            # as before, but nothing stays linked afterward. Unchecking
+            # something later never cascades anywhere. Pulling rather than
+            # pushing matches how a DJ actually works the list: finish one
+            # edit, move to the next one (its sibling, right below it once
+            # sorted), and grab what's already settled instead of scrolling
+            # back up to the edit worked a minute ago.
+            siblings_by_track = find_sibling_edits(tracks)
+
+            def metadata_final_value(row: dict):
+                """What would be written for this Metadata row: the typed/
+                edited value if there is one, else the suggestion."""
+                return state["metadata_values"].get((row["track_id"], row["field"]), row["new"])
+
+            # Genre / mood / charts tags only (the Metadata tab's fixes have
+            # their own select-all below). Spans every track in the plan, not
+            # just the visible page. Its checked state is recomputed from
+            # state each render, so the refresh() can't snap it back to
+            # unchecked.
+            tag_keys = {k for k in valid_keys if k[1] != "metadata"}
+
+            def toggle_all(e) -> None:
+                for key in tag_keys:
+                    state["checked"][key] = e.value
+                review_section.refresh()
+
+            # Album / Year / Genre fixes overwrite existing values, so they get
+            # their own select-all (Metadata tab) - and it skips rows with no
+            # suggestion and nothing typed, since there's no value to write.
+            metadata_selectable = [
+                (tid, row) for tid, info in tracks.items() for row in info["rows"]
+                if row["kind"] == "metadata" and metadata_final_value(row) not in (None, "")
+            ]
+
+            def toggle_all_metadata(e) -> None:
+                for tid, row in metadata_selectable:
+                    state["checked"][(tid, "metadata", row["tag"])] = e.value
+                review_section.refresh()
+
+            with ui.row().classes("items-center gap-2"):
+                if tag_keys:
+                    all_checked = all(state["checked"].get(key) for key in tag_keys)
+                    ui.checkbox("Select all tags (every track)", value=all_checked, on_change=toggle_all)
+                if metadata_selectable:
+                    all_meta_checked = all(
+                        state["checked"].get((tid, "metadata", row["tag"])) for tid, row in metadata_selectable
+                    )
+                    ui.checkbox(
+                        "Select all album / year / genre fixes", value=all_meta_checked, on_change=toggle_all_metadata
+                    ).tooltip("Nothing here is pre-checked - these overwrite existing values, so check what you've verified")
+                ui.label(
+                    f"{len(tracks)} track(s) with proposals - "
+                    + (
+                        "high-confidence tags are pre-checked, review the rest. "
+                        if has_tags else
+                        "nothing is pre-checked, review and check the fixes you want. "
+                    )
+                    + "Apply one track from its own panel, or Apply all at the bottom."
+                ).classes("text-gray-500")
+
+            # Pagination - at real-library scale (thousands of tracks) every
+            # track's expansion showing up at once, even collapsed, was
+            # measured at 500K+ DOM nodes and 20+ seconds just to build the
+            # element tree for 2,000 synthetic tracks before a page-size
+            # limit existed. Slicing to one page's worth of track shells is
+            # the actual fix for that; row content is also deferred until a
+            # track is opened (see build_track_content below) so even a full
+            # page of collapsed tracks stays cheap.
+            sorted_tracks = sorted(tracks.items(), key=lambda kv: ((kv[1]["artist"] or ""), kv[1]["title"] or ""))
+            page_size = state["page_size"]
+            total_pages = max(1, -(-len(sorted_tracks) // page_size))  # ceil div
+            state["page"] = max(1, min(state["page"], total_pages))
+            start = (state["page"] - 1) * page_size
+            page_tracks = sorted_tracks[start:start + page_size]
+
+            with ui.row().classes("items-center gap-3"):
+                def on_page_size_change(e) -> None:
+                    state["page_size"] = e.value
+                    state["page"] = 1
+                    review_section.refresh()
+
+                ui.select(PAGE_SIZE_OPTIONS, value=page_size, label="tracks per page").props("dense").classes(
+                    "w-32"
+                ).on_value_change(on_page_size_change)
+
+                if total_pages > 1:
+                    def on_page_change(e) -> None:
+                        state["page"] = e.value
+                        review_section.refresh()
+
+                    ui.pagination(1, total_pages, value=state["page"], direction_links=True, on_change=on_page_change)
+                    ui.label(f"tracks {start + 1}-{min(start + page_size, len(sorted_tracks))} of {len(sorted_tracks)}").classes(
+                        "text-xs text-gray-500"
+                    )
+
+            def render_rows(rows: list[dict], select_all_label: str) -> None:
+                """One kind's sub-group within a track's expansion - its
+                own heading, its own "select all", its own confidence-
+                sorted rows. Shared by both kinds; only the row data and
+                label differ."""
+                rows = sorted(rows, key=lambda r: -r["confidence"])
+                kind = rows[0]["kind"]
+                track_id = rows[0]["track_id"]
+
+                def toggle_sub(e, rows=rows, kind=kind) -> None:
+                    for row in rows:
+                        state["checked"][(row["track_id"], kind, row["tag"])] = e.value
+                    review_section.refresh()
+
+                ui.label(KIND_LABELS[kind]).classes("text-xs font-bold text-gray-500 uppercase mt-2")
+                with ui.row().classes("items-center gap-2 px-2 py-1 mb-1 bg-gray-50 dark:bg-gray-800 rounded"):
+                    ui.checkbox(select_all_label, value=False, on_change=toggle_sub).props("dense")
+
+                    sibling_ids = siblings_by_track.get(track_id, ()) if kind == "genre" else ()
+                    # One button per sibling, each pulling from that one
+                    # sibling specifically - not a single button pulling
+                    # from all of them merged together, so which edit a
+                    # given check actually came from stays visible (the
+                    # button names it) rather than blurring into "some
+                    # sibling, somewhere." Almost always exactly one sibling
+                    # in practice; this only matters when a song has three+
+                    # DJ edits in the library at once.
+                    for sibling_id in sibling_ids:
+                        sibling_title = tracks[sibling_id]["title"]
+                        sibling_has_checked = any(
+                            state["checked"].get((sibling_id, "genre", row["tag"]))
+                            for row in tracks[sibling_id]["rows"] if row["kind"] == "genre"
+                        )
+
+                        def copy_from_sibling(sibling_id=sibling_id, sibling_title=sibling_title, track_id=track_id) -> None:
+                            donor_checked_tags = [
+                                row["tag"] for row in tracks[sibling_id]["rows"]
+                                if row["kind"] == "genre" and state["checked"].get((sibling_id, "genre", row["tag"]))
+                            ]
+                            if not donor_checked_tags:
+                                notify(
+                                    f"\"{sibling_title}\" has no genre tags checked yet - check some there first",
+                                    type="warning",
+                                )
+                                return
+                            copied = 0
+                            for tag in donor_checked_tags:
+                                key = (track_id, "genre", tag)
+                                # Only where this track's own audio/catalog
+                                # lookup already proposed this exact tag as a
+                                # candidate - never invents one it didn't
+                                # earn. A one-time copy, not a live link:
+                                # nothing here keeps watching for future
+                                # changes on either track.
+                                if key in valid_keys and not state["checked"].get(key):
+                                    state["checked"][key] = True
+                                    copied += 1
+                            if copied:
+                                notify(f"Copied {copied} genre tag(s) from \"{sibling_title}\"", type="positive")
+                            else:
+                                notify(
+                                    f"Nothing new to copy from \"{sibling_title}\" - this track either already "
+                                    "has those tags checked or never proposed them as candidates",
+                                    type="warning",
+                                )
+                            review_section.refresh()
+
+                        copy_btn = ui.button(
+                            f"Copy checked genre tags from \"{sibling_title}\"", on_click=copy_from_sibling
+                        ).props("outline dense size=sm")
+                        if not sibling_has_checked:
+                            copy_btn.tooltip(f"\"{sibling_title}\" has no genre tags checked yet")
+
+                for row in rows:
+                    is_auto = row.get("is_auto", False)
+                    key = (row["track_id"], kind, row["tag"])
+                    with ui.element("div").style(ROW_GRID).classes(
+                        "w-full px-2 py-2 border-b border-gray-100 dark:border-gray-800 "
+                        "hover:bg-gray-50 dark:hover:bg-gray-800/60"
+                        + (" bg-green-50 dark:bg-green-950/30" if is_auto else "")
+                    ):
+                        # Pre-checked, not just flagged - a row that already
+                        # cleared its action's auto-include bar shouldn't
+                        # need an extra click on top of the one Save
+                        # Decisions click everything else needs. Still just
+                        # a checkbox: uncheck it like any other if you
+                        # disagree with this one. Reads its initial value
+                        # from state["checked"] (already defaulted above)
+                        # and writes back on every change, rather than being
+                        # the source of truth itself - the checkbox object
+                        # doesn't survive a page turn, the dict does.
+                        cb = ui.checkbox(value=state["checked"][key]).props("dense")
+                        cb.on_value_change(lambda e, key=key: state["checked"].__setitem__(key, e.value))
+
+                        label = row["tag"] + ("  · new" if row["is_new"] else "")
+                        label_classes = "truncate cursor-pointer"
+                        if is_auto:
+                            label_classes += " text-green-700 dark:text-green-400"
+                        tag_label = ui.label(label).classes(label_classes)
+                        tag_label.on("click", lambda e, cb=cb: setattr(cb, "value", not cb.value))
+                        tag_label.tooltip("Click to toggle")
+
+                        if row["is_new"]:
+                            default_category = state["category_choice"].get(key, row.get("suggested_category_id"))
+                            select = ui.select(
+                                category_options,
+                                value=default_category,
+                                label="category",
+                            ).props("dense outlined").classes("w-full")
+                            select.on_value_change(lambda e, key=key: state["category_choice"].__setitem__(key, e.value))
+                        else:
+                            ui.element("div")  # empty grid cell - keeps columns aligned
+
+                        ui.linear_progress(value=row["confidence"], show_value=False).classes("w-full")
+                        ui.label(f"{row['confidence']:.0%}").classes("text-sm text-right")
+
+                        # Same grid cell serves either badge - a row is
+                        # never both auto-cleared and low-confidence.
+                        if is_auto:
+                            ui.icon("check_circle", color="green").props("size=xs").tooltip(
+                                f"Cleared {KIND_LABELS[kind]}'s auto-include confidence bar "
+                                f"({min_conf_by_kind[kind]:.0%}+) - pre-checked"
+                            )
+                        elif row.get("low_confidence"):
+                            ui.icon("warning", color="orange").props("size=xs").tooltip("Low confidence")
+                        else:
+                            ui.element("div")
+
+                        with ui.button(icon="more_vert").props("flat round dense size=sm"):
+                            with ui.menu():
+                                for src in row["sources"]:
+                                    text = f"{src['source']}: {src.get('note') or ''}"
+                                    item = ui.menu_item(text)
+                                    if src.get("url"):
+                                        item.on("click", lambda url=src["url"]: ui.navigate.to(url, new_tab=True))
+
+            def render_metadata_rows(rows: list[dict]) -> None:
+                """A track's Album / Year / Genre fixes: old value struck
+                through -> an editable box holding the suggestion. Unlike tag
+                rows there's no confidence bar and nothing is pre-checked
+                (these overwrite what's there); typing into a box checks its
+                row. A row with no suggestion starts with an empty box and
+                can't be applied until something is typed."""
+                field_order = {"albumTitle": 0, "year": 1, "genre": 2}
+                rows = sorted(rows, key=lambda r: field_order.get(r["field"], 9))
+                ui.label(KIND_LABELS["metadata"]).classes("text-xs font-bold text-gray-500 uppercase mt-2")
+                for row in rows:
+                    key = (row["track_id"], "metadata", row["tag"])
+                    value_key = (row["track_id"], row["field"])
+                    old_text = str(row["old"]) if row["old"] not in (None, "") else "(empty)"
+                    with ui.row().classes(
+                        "w-full items-center gap-3 px-2 py-2 border-b border-gray-100 dark:border-gray-800 no-wrap"
+                    ):
+                        cb = ui.checkbox(value=state["checked"][key]).props("dense")
+                        cb.on_value_change(lambda e, key=key: state["checked"].__setitem__(key, e.value))
+                        ui.label(metadata_plan_module.FIELD_LABELS[row["field"]]).classes("w-12 text-sm font-medium")
+                        old_label = ui.label(old_text).classes("text-sm text-gray-400 line-through truncate w-56 shrink-0")
+                        # Full-text popover only where the text is actually cut
+                        # off; the label is a fixed 14rem box, so on a short
+                        # value a tooltip pops up over the empty space beside it.
+                        if len(old_text) > 28:
+                            old_label.tooltip(old_text)
+                        ui.icon("arrow_forward").props("size=xs").classes("text-gray-400 shrink-0")
+                        box = ui.input(
+                            value="" if metadata_final_value(row) is None else str(metadata_final_value(row)),
+                            placeholder="no suggestion - type one",
+                        ).props("dense outlined").classes("flex-grow")
+
+                        def on_edit(e, value_key=value_key, key=key, cb=cb) -> None:
+                            state["metadata_values"][value_key] = e.value
+                            if e.value and not state["checked"].get(key):
+                                cb.value = True
+
+                        box.on_value_change(on_edit)
+                        # Year/Album suggestions three or more sources agree on (the plan
+                        # stores those at 0.85; two-source agreement is 0.65)
+                        # get a quiet green check instead of the grey info
+                        # icon, and only while the box still holds the
+                        # suggestion - once you type something else it's yours.
+                        strong = row["field"] in ("year", "albumTitle") and row["new"] is not None and row["confidence"] >= 0.85
+                        if strong:
+                            tick = ui.icon("verified", color="green").props("size=xs").classes("shrink-0")
+                            tick.tooltip("Strong agreement - three or more sources agree on this")
+                            info_icon = ui.icon("info", color="grey").props("size=xs").classes("shrink-0")
+                            info_icon.tooltip(row["reason"])
+                            info_icon.set_visibility(False)
+
+                            def on_strong_edit(e, row=row, tick=tick, info_icon=info_icon) -> None:
+                                still = str(e.value).strip() == str(row["new"])
+                                tick.set_visibility(still)
+                                info_icon.set_visibility(not still)
+
+                            box.on_value_change(on_strong_edit)
+                        else:
+                            ui.icon("info", color="grey").props("size=xs").classes("shrink-0").tooltip(row["reason"])
+                    if row["field"] in ("year", "albumTitle"):
+                        # Visible, not just in the tooltip: which source said
+                        # what is the whole basis for trusting (or not) a year.
+                        strong_row = strong
+                        ui.label(row["reason"]).classes(
+                            "text-xs px-2 pb-1 -mt-1 "
+                            + ("text-green-700 dark:text-green-400" if strong_row else "text-gray-500")
+                        )
+
+            for track_id, info in page_tracks:
+                genre_rows = [r for r in info["rows"] if r["kind"] == "genre"]
+                mood_rows = [r for r in info["rows"] if r["kind"] == "mood"]
+                charts_rows = [r for r in info["rows"] if r["kind"] == "charts"]
+                metadata_rows = [r for r in info["rows"] if r["kind"] == "metadata"]
+                caption_bits = []
+                if metadata_rows:
+                    caption_bits.append(f"{len(metadata_rows)} album/year/genre fix(es)")
+                if genre_rows:
+                    caption_bits.append(f"{len(genre_rows)} genre")
+                if mood_rows:
+                    caption_bits.append(f"{len(mood_rows)} mood")
+                if charts_rows:
+                    caption_bits.append(f"{len(charts_rows)} charts")
+                caption = " · ".join(caption_bits) + " candidate(s)"
+
+                no_match_bits = []
+                if not mood_rows and track_id in mood_no_match:
+                    no_match_bits.append(f"Mood/Theme: {mood_no_match[track_id]}")
+                if not charts_rows and track_id in charts_no_match:
+                    no_match_bits.append(f"Charts: {charts_no_match[track_id]}")
+                if not metadata_rows and track_id in metadata_failed:
+                    no_match_bits.append("Album/Year: a year source was unreachable - scan again later")
+                if no_match_bits:
+                    # Ran (this track just wasn't sitting on the other
+                    # action(s)' candidates alone) and genuinely found
+                    # nothing new - say why, rather than a DJ wondering
+                    # whether that action is even working. Not folded into
+                    # caption_bits above, same reasoning as the sibling-
+                    # detection note below - it isn't another "N
+                    # candidate(s)" clause.
+                    caption += " — " + " — ".join(no_match_bits)
+
+                n_siblings = len(siblings_by_track.get(track_id, ()))
+                if n_siblings:
+                    # No live sync to announce anymore (see render_rows'
+                    # "Copy checked genre tags from..." button) - just naming
+                    # that sibling edit(s) exist and are detected, so it's
+                    # obvious why that button showed up rather than a DJ
+                    # wondering where it came from. Appended after
+                    # " candidate(s)", not folded into caption_bits above,
+                    # so it doesn't read as another "N candidate(s)" clause.
+                    caption += f" — {n_siblings} sibling edit{'s' if n_siblings != 1 else ''} detected"
+
+                # Lazy render: a collapsed track only ever costs an
+                # expansion shell + one empty container (a couple of DOM
+                # nodes) - its actual candidate rows (the expensive part,
+                # ~7 elements each) are only built the first time it's
+                # opened, not for every track on the page whether you look
+                # at it or not. `built` guards against rebuilding on every
+                # subsequent open/close of the same track.
+                built = {"done": False}
+
+                def populate(
+                    container, genre_rows=genre_rows, mood_rows=mood_rows, charts_rows=charts_rows,
+                    metadata_rows=metadata_rows, built=built,
+                    text=search_text(info["artist"], info["title"]), track_id=track_id,
+                ) -> None:
+                    if built["done"]:
+                        return
+                    built["done"] = True
+                    with container:
+                        # For checking a suggestion yourself: paste into a
+                        # search engine, Wikipedia, Discogs...
+                        # Copied by JS inside the click itself, not by a
+                        # server round trip: a desktop webview only lets a page
+                        # write the clipboard while the user's click is still
+                        # "current", and ui.clipboard.write() (server -> browser)
+                        # can arrive too late and fail without any error. The
+                        # textarea + execCommand path is the fallback for a
+                        # webview that doesn't offer navigator.clipboard.
+                        copy_js = (
+                            "() => {"
+                            f"const t = {json.dumps(text)};"
+                            "const fallback = () => {"
+                            "const a = document.createElement('textarea'); a.value = t;"
+                            "a.style.position = 'fixed'; a.style.opacity = '0'; document.body.appendChild(a);"
+                            "a.select(); try { document.execCommand('copy'); } catch (e) {} a.remove(); };"
+                            "if (navigator.clipboard && navigator.clipboard.writeText) {"
+                            "navigator.clipboard.writeText(t).catch(fallback); } else { fallback(); }"
+                            "emit(); }"
+                        )
+                        if genre_rows:
+                            render_rows(genre_rows, "Select all genre tags for this track")
+                        if mood_rows:
+                            render_rows(mood_rows, "Select all mood tags for this track")
+                        if charts_rows:
+                            render_rows(charts_rows, "Select all chart tags for this track")
+                        if metadata_rows:
+                            render_metadata_rows(metadata_rows)
+                        # Applies only what's checked on THIS track (all four
+                        # kinds), at the bottom so you apply after reviewing the
+                        # rows; "Apply all" at the bottom of the page does every
+                        # track.
+                        # Footer: Copy on the left (to check a doubtful row
+                        # yourself), Apply on the right.
+                        with ui.row().classes("w-full items-center justify-between mt-2 mb-1"):
+                            ui.button("Copy artist - title", icon="content_copy").props(
+                                "flat dense no-caps size=sm"
+                            ).tooltip(text).on(
+                                "click", lambda text=text: notify(f"Copied: {text}"), js_handler=copy_js,
+                            )
+                            ui.button(
+                                "Apply selected metadata to this track", icon="check",
+                                on_click=lambda tid=track_id: save(tid),
+                            ).props("color=primary dense no-caps size=sm")
+
+                # Starts open if it was open before whatever triggered this
+                # render (see state["expanded_tracks"]'s own comment) -
+                # populate it immediately in that case, since there's no
+                # fresh "just opened it" on_value_change event to do that
+                # for us when the expansion is created already-open.
+                was_expanded = track_id in state["expanded_tracks"]
+                expansion = ui.expansion(
+                    f"{info['artist']} — {info['title']}", caption=caption, value=was_expanded
+                ).classes("w-full border border-gray-200 dark:border-gray-700 rounded-lg mb-2")
+                with expansion:
+                    content = ui.column().classes("w-full gap-0")
+                if was_expanded:
+                    populate(content)
+
+                def on_expansion_toggle(e, c=content, p=populate, tid=track_id) -> None:
+                    if e.value:
+                        state["expanded_tracks"].add(tid)
+                        p(c)
+                    else:
+                        state["expanded_tracks"].discard(tid)
+
+                expansion.on_value_change(on_expansion_toggle)
+
+            async def save(only_track_id=None):
+                """Apply what's checked - for one track if only_track_id is given
+                (its own Apply button), else for every track (Apply all)."""
+                approved = {
+                    "genre": {"review": [], "create": []},
+                    "mood": {"review": [], "create": []},
+                    "charts": {"review": [], "create": []},
+                }
+                skipped_no_category = 0
+                approved_metadata: list[dict] = []
+                skipped_empty_metadata = 0
+                for track_id, info in tracks.items():
+                    if only_track_id is not None and track_id != only_track_id:
+                        continue
+                    for row in info["rows"]:
+                        key = (track_id, row["kind"], row["tag"])
+                        if not state["checked"].get(key):
+                            continue
+                        if row["kind"] == "metadata":
+                            value = metadata_final_value(row)
+                            if value in (None, "") or not str(value).strip():
+                                skipped_empty_metadata += 1
+                            else:
+                                approved_metadata.append({**row, "new": value})
+                            continue
+                        if row["is_new"]:
+                            category_id = state["category_choice"].get(key, row.get("suggested_category_id"))
+                            if category_id is None:
+                                skipped_no_category += 1
+                                continue
+                            approved[row["kind"]]["create"].append({**row, "category_id": category_id})
+                        else:
+                            approved[row["kind"]]["review"].append(row)
+
+                if not approved_metadata and not any(
+                    approved[k][b] for k in ("genre", "mood", "charts") for b in ("review", "create")
+                ):
+                    msg = "Nothing checked on this track - nothing to apply" if only_track_id is not None else "Nothing checked - nothing to save"
+                    if skipped_no_category:
+                        msg = f"{skipped_no_category} new-tag row(s) checked but no category chosen - pick one first"
+                    elif skipped_empty_metadata:
+                        msg = f"{skipped_empty_metadata} album/year/genre row(s) checked but empty - type a value first"
+                    notify(msg, type="warning")
+                    return
+
+                apply_fns = {
+                    "genre": genre_apply.apply_decisions,
+                    "mood": mood_apply.apply_decisions,
+                    "charts": charts_apply.apply_decisions,
+                }
+                results: dict[str, dict] = {}
                 try:
-                    new_mood_plan = await run.io_bound(
-                        mood_plan.generate_plan,
+                    for kind in ("genre", "mood", "charts"):
+                        if approved[kind]["review"] or approved[kind]["create"]:
+                            results[kind] = await run.io_bound(
+                                apply_fns[kind], approved[kind]["review"], approved[kind]["create"]
+                            )
+                except Exception as e:
+                    # apply_decisions() itself only raises for something
+                    # outside its own per-tag error handling (e.g. Lexicon
+                    # unreachable) - without this, that exception would just
+                    # die silently server-side and nothing would ever tell
+                    # you Apply didn't actually do anything.
+                    notify(f"Apply failed: {e}", type="negative")
+                    return
+
+                # Album / Year / Genre fixes go through their own apply: it
+                # overwrites rather than merges, re-checks each row against
+                # Lexicon first, logs old values for undo, and verifies after.
+                metadata_result = None
+                if approved_metadata:
+                    try:
+                        metadata_result = await run.io_bound(metadata_apply.apply_decisions, approved_metadata)
+                    except Exception as e:
+                        notify(f"Applying album/year/genre fixes failed: {e}", type="negative")
+
+                # Count unique tracks, not len(entries) summed across kinds -
+                # a track that got both a genre tag and a mood tag in the
+                # same save produces one entry in each result, which would
+                # double-count it as "2 tracks" rather than the 1 it is.
+                touched_tracks = {e["track_id"] for r in results.values() for e in r["entries"]}
+                n_tags = sum(len(e["tags_added"]) for r in results.values() for e in r["entries"])
+                failed_creates_all = [f for r in results.values() for f in r["failed_creates"]]
+                # Distinct from failed_creates_all: a tag that already
+                # exists (or just got created above) but that Lexicon then
+                # refused to actually attach to a track - see apply.py's
+                # _merge_rows docstring. Used to be swallowed entirely (a
+                # bare print() server-side, nothing telling the DJ or this
+                # screen it happened at all) - a row like that stayed
+                # checked forever with zero explanation, which is exactly
+                # what a real DJ hit.
+                failed_writes_all = [f for r in results.values() for f in r["failed"]]
+                msg_parts: list[str] = []
+                any_write_failed = bool(failed_creates_all or failed_writes_all)
+                if results or skipped_no_category:
+                    msg = f"Applied {n_tags} tag(s) across {len(touched_tracks)} track(s)"
+                    if skipped_no_category:
+                        msg += f" - skipped {skipped_no_category} new-tag row(s) with no category chosen"
+                    if failed_creates_all:
+                        names = ", ".join(f"'{f['tag']}' ({f['error']})" for f in failed_creates_all)
+                        msg += f" - failed to create: {names}"
+                    if failed_writes_all:
+                        names = ", ".join(f"{f['artist']} — {f['title']} ({f['error']})" for f in failed_writes_all)
+                        msg += f" - failed to write: {names}"
+                    msg_parts.append(msg)
+                if metadata_result is not None:
+                    n_fields = sum(len(e["changes"]) for e in metadata_result["entries"])
+                    meta_msg = f"Fixed {n_fields} album/year/genre value(s) across {len(metadata_result['entries'])} track(s)"
+                    if metadata_result["entries"]:
+                        meta_msg += " (old values saved - undo with: python metadata_apply.py --undo)"
+                    if metadata_result["failed"]:
+                        names = "; ".join(
+                            f"{f['artist']} — {f['title']} ({', '.join(f['fields'])}: {f['error']})"
+                            for f in metadata_result["failed"]
+                        )
+                        meta_msg += f" - not written: {names}"
+                        any_write_failed = True
+                    msg_parts.append(meta_msg)
+                if skipped_empty_metadata:
+                    msg_parts.append(f"skipped {skipped_empty_metadata} album/year/genre row(s) with nothing typed")
+                notify(" | ".join(msg_parts), type="positive" if not any_write_failed else "warning")
+
+                # Drop whatever's now correctly reflected in Lexicon from
+                # the in-memory plans - otherwise those rows sit there
+                # still checked, the review screen keeps showing tags that
+                # already made it to Lexicon (or were already there before
+                # this save), and generate()'s "you have unsaved checked
+                # rows" guard falsely trips on a plan that was, in fact,
+                # fully resolved. resolved_pairs (not just entries' own
+                # tags_added) covers both a freshly-written tag and one
+                # that turned out to already be on the track - either way,
+                # nothing about that row still needs a decision. Rows
+                # checked but skipped (no category), or belonging to a
+                # track apply.py's _merge_rows reported as failed, are
+                # deliberately left in place, still checked - those
+                # genuinely still need a decision or a retry.
+                plans = {"genre": state["genre_plan"], "mood": state["mood_plan"], "charts": state["charts_plan"]}
+                # Same paths group_by_track()'s callers already load from at
+                # startup - see PLAN_FILE section below. Writing the pruned
+                # plan back here (not just mutating the in-memory dict) is
+                # what actually makes an apply durable: without it, only
+                # *this* browser session's memory ever reflected the prune,
+                # and NiceGUI's own reconnect_timeout (see ui.run() below)
+                # means any real disconnect - a DJ stepping away for a few
+                # minutes, a restart, a crash - forces a brand new build_ui()
+                # that re-reads these files fresh. Confirmed directly: a real
+                # DJ applied 221 tags, stepped away ~5-10 minutes, and came
+                # back to the exact same 221 tags showing as still-unsaved -
+                # the file on disk had never changed, so the fresh session
+                # had no way to know they were already done.
+                plan_files = {"genre": GENRE_PLAN_FILE, "mood": MOOD_PLAN_FILE, "charts": CHARTS_PLAN_FILE}
+                changed = False
+                for kind, result in results.items():
+                    plan = plans[kind]
+                    if not plan:
+                        continue
+                    resolved_pairs = result["resolved_pairs"]
+                    if not resolved_pairs:
+                        continue
+                    changed = True
+                    for bucket in ("auto", "review", "create"):
+                        plan[bucket] = [r for r in plan.get(bucket, []) if (r["track_id"], r["tag"]) not in resolved_pairs]
+                    plan_files[kind].write_text(json.dumps(plan, indent=1))
+                if metadata_result is not None and metadata_result["resolved_pairs"] and state["metadata_plan"]:
+                    changed = True
+                    plan = state["metadata_plan"]
+                    plan["review"] = [
+                        r for r in plan.get("review", []) if (r["track_id"], r["field"]) not in metadata_result["resolved_pairs"]
+                    ]
+                    METADATA_PLAN_FILE.write_text(json.dumps(plan, indent=1))
+                if changed:
+                    review_section.refresh()
+
+            ui.button("Apply all", on_click=lambda: save()).props("color=primary").classes("mt-4")
+
+        review_section()
+
+        async def generate():
+            include_genre = has_tags and genre_enabled_checkbox.value
+            include_mood = has_tags and mood_enabled_checkbox.value
+            include_charts = has_tags and charts_enabled_checkbox.value
+            include_metadata = not has_tags
+            if not include_genre and not include_mood and not include_charts and not include_metadata:
+                notify("Turn on at least one of Genre/Subgenre, Mood/Theme or Charts before generating", type="warning")
+                return
+
+            # Album/Year asks MusicBrainz about every track, ~1 per second.
+            # A whole-library scan with no cap would run for the better part
+            # of an hour - so it has to be asked for deliberately, with a
+            # count, rather than falling out of the default scan mode.
+            if (
+                include_metadata and scan_mode_select.value == "all"
+                and not (limit_input.value and int(limit_input.value) > 0)
+            ):
+                include_metadata = False
+                notify(
+                    "Album / Year / Genre fixes skipped: a whole-library scan would query MusicBrainz for every "
+                    "track (~1/second). Pick Incoming or Most recently added, or set a count.",
+                    type="warning",
+                )
+                if not (include_genre or include_mood or include_charts):
+                    return
+
+            enabled_sources = {name for name, cb in source_checkboxes.items() if cb.value}
+            if include_genre and not enabled_sources:
+                notify(
+                    "Turn at least one Genre/Subgenre source back on, or turn off Genre/Subgenre",
+                    type="warning",
+                )
+                return
+
+            if scan_mode_select.value == "track" and track_picker.value is None:
+                notify("Search for and pick a track first", type="warning")
+                return
+
+            checked = sum(1 for v in state["checked"].values() if v)
+            if checked:
+                with ui.dialog() as confirm_dialog, ui.card():
+                    ui.label(
+                        f"{checked} checked tag(s) haven't been saved yet. "
+                        f"Generating a new plan will discard them - they won't "
+                        f"be written anywhere."
+                    )
+                    with ui.row().classes("w-full justify-end gap-2 mt-2"):
+                        ui.button("Cancel", on_click=lambda: confirm_dialog.submit("cancel")).props("flat")
+                        ui.button(
+                            "Discard and generate", color="negative",
+                            on_click=lambda: confirm_dialog.submit("continue"),
+                        )
+                if await confirm_dialog != "continue":
+                    return
+
+                # Confirming "Discard and generate" should actually discard
+                # them right away, not just schedule a replacement that
+                # only shows up once the new run finishes - otherwise the
+                # stale list (checkboxes, expansions, everything) keeps
+                # sitting on screen for the whole run, which reads as if
+                # nothing was discarded at all. Only clears whichever
+                # action(s) are about to be regenerated: an action left
+                # unchecked this run keeps its existing plan untouched.
+                if include_genre:
+                    state["genre_plan"] = None
+                if include_mood:
+                    state["mood_plan"] = None
+                if include_charts:
+                    state["charts_plan"] = None
+                if include_metadata:
+                    state["metadata_plan"] = None
+                    state["metadata_values"].clear()
+                review_section.refresh()
+
+            stop_event.clear()
+            generate_button.disable()
+            stop_button.visible = True
+            stop_button.enable()
+            progress_bar.visible = True
+            progress.update(
+                current=0, total=0, phase="", artist="", title="", result=None,
+                rendered=-1, stopping=False, phase_started_at=None,
+            )
+            preview_container.clear()
+            progress_label.text = "starting..."
+
+            def on_track_planned(i, total, track, result):
+                progress.update(
+                    current=i, total=total,
+                    artist=track.get("artist") or "", title=track.get("title") or "",
+                    result=result,
+                )
+
+            scan_mode = scan_mode_select.value
+            # "track" is a GUI-only concept - plan.py/mood_plan.py's own
+            # scan_mode only ever means which *pool* to fetch from
+            # ("all"/"recent"/"incoming"); a single track is that same
+            # "all" pool narrowed down by the existing track_id param
+            # (already built for the CLI's own --track-id - see plan.py's
+            # docstring), not a fourth pool of its own. limit doesn't mean
+            # anything for one already-identified track either.
+            picked_track_id = track_picker.value if scan_mode == "track" else None
+            backend_scan_mode = "all" if scan_mode == "track" else scan_mode
+            limit = int(limit_input.value) if limit_input.value and scan_mode != "track" else None
+
+            new_genre_plan = state.get("genre_plan")
+            new_mood_plan = state.get("mood_plan")
+            new_charts_plan = state.get("charts_plan")
+            new_metadata_plan = state.get("metadata_plan")
+            any_failed = False
+            stopped = False
+
+            # Only "Whole library" has a saved position to resume from at
+            # all (see scan_progress.py) - None here means "start from the
+            # beginning", same as before this existed, for "recent"/
+            # "incoming"/"track" or a first-ever whole-library run. Charts
+            # never resumes regardless of scan_mode - see charts_plan.py's
+            # own docstring on why a saved position isn't worth it there.
+            resuming = scan_mode == "all"
+
+            if include_genre:
+                progress.update(phase="Genre", current=0, total=0, rendered=-1, phase_started_at=time.monotonic())
+                try:
+                    new_genre_plan = await run.io_bound(
+                        genre_plan_module.generate_plan,
                         limit=limit,
                         scan_mode=backend_scan_mode,
                         track_id=picked_track_id,
+                        enabled_sources=enabled_sources,
                         on_track_planned=on_track_planned,
                         should_stop=stop_event.is_set,
-                        since_track_id=scan_progress.get_cursor("mood") if resuming else None,
+                        since_track_id=scan_progress.get_cursor("genre") if resuming else None,
                     )
-                    if new_mood_plan.get("stopped_early"):
+                    if new_genre_plan.get("stopped_early"):
                         stopped = True
                     if resuming:
-                        scan_progress.advance("mood", new_mood_plan.get("last_scanned_track_id"))
+                        # Advances only as far as this run actually got -
+                        # last_scanned_track_id is None (a no-op) if a stop
+                        # landed before the first track finished.
+                        scan_progress.advance("genre", new_genre_plan.get("last_scanned_track_id"))
                 except Exception as e:
-                    notify(f"Mood/Theme plan generation failed: {e}", type="negative")
+                    notify(f"Genre/Subgenre plan generation failed: {e}", type="negative")
                     any_failed = True
 
-        if include_charts:
-            if stop_event.is_set():
-                # Same short-circuit as the Mood phase above - a stop
-                # requested during an earlier phase means Charts never
-                # starts at all either.
-                stopped = True
-            else:
-                progress.update(phase="Charts", current=0, total=0, rendered=-1, phase_started_at=time.monotonic())
-                try:
-                    new_charts_plan = await run.io_bound(
-                        charts_plan_module.generate_plan,
-                        limit=limit,
-                        scan_mode=backend_scan_mode,
-                        track_id=picked_track_id,
-                        on_track_planned=on_track_planned,
-                        should_stop=stop_event.is_set,
-                        # No since_track_id - Charts always scans fresh,
-                        # never resumes (see charts_plan.py's docstring).
-                    )
-                    if new_charts_plan.get("stopped_early"):
-                        stopped = True
-                except Exception as e:
-                    notify(f"Charts plan generation failed: {e}", type="negative")
-                    any_failed = True
+            if include_mood:
+                if stop_event.is_set():
+                    # Genre phase (run first) already saw a stop request -
+                    # the mood phase never starts at all, rather than
+                    # kicking off a second scan after the DJ already asked
+                    # to stop.
+                    stopped = True
+                else:
+                    progress.update(phase="Mood", current=0, total=0, rendered=-1, phase_started_at=time.monotonic())
+                    try:
+                        new_mood_plan = await run.io_bound(
+                            mood_plan.generate_plan,
+                            limit=limit,
+                            scan_mode=backend_scan_mode,
+                            track_id=picked_track_id,
+                            on_track_planned=on_track_planned,
+                            should_stop=stop_event.is_set,
+                            since_track_id=scan_progress.get_cursor("mood") if resuming else None,
+                        )
+                        if new_mood_plan.get("stopped_early"):
+                            stopped = True
+                        if resuming:
+                            scan_progress.advance("mood", new_mood_plan.get("last_scanned_track_id"))
+                    except Exception as e:
+                        notify(f"Mood/Theme plan generation failed: {e}", type="negative")
+                        any_failed = True
 
-        if include_metadata:
-            if stop_event.is_set():
-                stopped = True
-            else:
-                progress.update(phase="Album/Year/Genre", current=0, total=0, rendered=-1, phase_started_at=time.monotonic())
-                try:
-                    new_metadata_plan = await run.io_bound(
-                        metadata_plan_module.generate_plan,
-                        limit=limit,
-                        scan_mode=backend_scan_mode,
-                        track_id=picked_track_id,
-                        on_track_planned=on_track_planned,
-                        should_stop=stop_event.is_set,
-                    )
-                    if new_metadata_plan.get("stopped_early"):
-                        stopped = True
-                except Exception as e:
-                    notify(f"Album/Year/Genre scan failed: {e}", type="negative")
-                    any_failed = True
+            if include_charts:
+                if stop_event.is_set():
+                    # Same short-circuit as the Mood phase above - a stop
+                    # requested during an earlier phase means Charts never
+                    # starts at all either.
+                    stopped = True
+                else:
+                    progress.update(phase="Charts", current=0, total=0, rendered=-1, phase_started_at=time.monotonic())
+                    try:
+                        new_charts_plan = await run.io_bound(
+                            charts_plan_module.generate_plan,
+                            limit=limit,
+                            scan_mode=backend_scan_mode,
+                            track_id=picked_track_id,
+                            on_track_planned=on_track_planned,
+                            should_stop=stop_event.is_set,
+                            # No since_track_id - Charts always scans fresh,
+                            # never resumes (see charts_plan.py's docstring).
+                        )
+                        if new_charts_plan.get("stopped_early"):
+                            stopped = True
+                    except Exception as e:
+                        notify(f"Charts plan generation failed: {e}", type="negative")
+                        any_failed = True
 
-        progress_bar.visible = False
-        stop_button.visible = False
-        generate_button.enable()
+            if include_metadata:
+                if stop_event.is_set():
+                    stopped = True
+                else:
+                    progress.update(phase="Album/Year/Genre", current=0, total=0, rendered=-1, phase_started_at=time.monotonic())
+                    try:
+                        new_metadata_plan = await run.io_bound(
+                            metadata_plan_module.generate_plan,
+                            limit=limit,
+                            scan_mode=backend_scan_mode,
+                            track_id=picked_track_id,
+                            on_track_planned=on_track_planned,
+                            should_stop=stop_event.is_set,
+                        )
+                        if new_metadata_plan.get("stopped_early"):
+                            stopped = True
+                    except Exception as e:
+                        notify(f"Album/Year/Genre scan failed: {e}", type="negative")
+                        any_failed = True
 
-        state["genre_plan"] = new_genre_plan
-        state["mood_plan"] = new_mood_plan
-        state["charts_plan"] = new_charts_plan
-        state["metadata_plan"] = new_metadata_plan
-        review_section.refresh()
-        if resuming:
-            # The cursor (and possibly the library itself) just moved -
-            # drop the cached snapshot so the progress caption re-fetches
-            # instead of showing a stale count/position.
-            state["library_snapshot"] = None
-            scan_progress_caption.refresh()
-        genre_counts = new_genre_plan if include_genre else None
-        mood_counts = new_mood_plan if include_mood else None
-        charts_counts = new_charts_plan if include_charts else None
-        parts = []
-        if genre_counts:
-            parts.append(
-                f"Genre: {len(genre_counts['auto'])} pre-checked, {len(genre_counts['review'])} review, "
-                f"{len(genre_counts['create'])} new-tag"
+            progress_bar.visible = False
+            stop_button.visible = False
+            generate_button.enable()
+
+            state["genre_plan"] = new_genre_plan
+            state["mood_plan"] = new_mood_plan
+            state["charts_plan"] = new_charts_plan
+            state["metadata_plan"] = new_metadata_plan
+            review_section.refresh()
+            if resuming:
+                # The cursor (and possibly the library itself) just moved -
+                # drop the cached snapshot so the progress caption re-fetches
+                # instead of showing a stale count/position.
+                state["library_snapshot"] = None
+                scan_progress_caption.refresh()
+            genre_counts = new_genre_plan if include_genre else None
+            mood_counts = new_mood_plan if include_mood else None
+            charts_counts = new_charts_plan if include_charts else None
+            parts = []
+            if genre_counts:
+                parts.append(
+                    f"Genre: {len(genre_counts['auto'])} pre-checked, {len(genre_counts['review'])} review, "
+                    f"{len(genre_counts['create'])} new-tag"
+                )
+            if mood_counts:
+                parts.append(
+                    f"Mood: {len(mood_counts['auto'])} pre-checked, {len(mood_counts['review'])} review, "
+                    f"{len(mood_counts['create'])} new-tag"
+                )
+            if charts_counts:
+                parts.append(
+                    f"Charts: {len(charts_counts['auto'])} pre-checked, {len(charts_counts['review'])} review, "
+                    f"{len(charts_counts['create'])} new-tag"
+                )
+            metadata_counts = new_metadata_plan if include_metadata else None
+            if metadata_counts:
+                n_fixes = len(metadata_counts["review"])
+                n_meta_tracks = len({r["track_id"] for r in metadata_counts["review"]})
+                n_unreachable = len(metadata_counts.get("lookup_failed", []))
+                parts.append(
+                    f"Album/Year/Genre: {n_fixes} suggestion(s) on {n_meta_tracks} track(s)"
+                    + (f", {n_unreachable} had a year source unreachable (busy - scan again later)" if n_unreachable else "")
+                )
+            summary = " | ".join(parts) if parts else "no plan generated"
+            notify(
+                f"{'Stopped early' if stopped else 'Plan ready'}: {summary} - nothing written yet, "
+                f"review and click Apply",
+                type="negative" if any_failed else ("warning" if stopped else "positive"),
             )
-        if mood_counts:
-            parts.append(
-                f"Mood: {len(mood_counts['auto'])} pre-checked, {len(mood_counts['review'])} review, "
-                f"{len(mood_counts['create'])} new-tag"
-            )
-        if charts_counts:
-            parts.append(
-                f"Charts: {len(charts_counts['auto'])} pre-checked, {len(charts_counts['review'])} review, "
-                f"{len(charts_counts['create'])} new-tag"
-            )
-        metadata_counts = new_metadata_plan if include_metadata else None
-        if metadata_counts:
-            n_fixes = len(metadata_counts["review"])
-            n_meta_tracks = len({r["track_id"] for r in metadata_counts["review"]})
-            n_unreachable = len(metadata_counts.get("lookup_failed", []))
-            parts.append(
-                f"Album/Year/Genre: {n_fixes} suggestion(s) on {n_meta_tracks} track(s)"
-                + (f", {n_unreachable} had a year source unreachable (busy - scan again later)" if n_unreachable else "")
-            )
-        summary = " | ".join(parts) if parts else "no plan generated"
-        notify(
-            f"{'Stopped early' if stopped else 'Plan ready'}: {summary} - nothing written yet, "
-            f"review and click Apply",
-            type="negative" if any_failed else ("warning" if stopped else "positive"),
-        )
 
-    def request_stop():
-        stop_event.set()
-        progress["stopping"] = True
-        stop_button.disable()
+        def request_stop():
+            stop_event.set()
+            progress["stopping"] = True
+            stop_button.disable()
 
-    generate_button.on_click(generate)
-    stop_button.on_click(request_stop)
+        generate_button.on_click(generate)
+        stop_button.on_click(request_stop)
+
+    # Two self-contained experiences: applying tags (Genre/Subgenre,
+    # Mood/Theme, Charts) and fixing metadata (Album / Year / Genre).
+    # Each tab has its own scan controls, plan, review list and Apply, so
+    # a plan from one never shows up in the other. Tab panels keep their
+    # contents while hidden, so switching tabs keeps each tab's plan and
+    # unsaved checks.
+    with ui.tabs().classes("w-full") as experience_tabs:
+        tags_tab = ui.tab("Tags")
+        metadata_tab = ui.tab("Metadata")
+    with ui.tab_panels(experience_tabs, value=tags_tab).classes("w-full"):
+        with ui.tab_panel(tags_tab):
+            build_experience("tags")
+        with ui.tab_panel(metadata_tab):
+            build_experience("metadata")
+
 
     # Settings - per-DJ tuning of source_weights.yaml/mood_weights.yaml
     # (weights, auto-include thresholds, new_tag_category), previously

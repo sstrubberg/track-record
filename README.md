@@ -422,7 +422,7 @@ the toolkit for their own library without touching code.
 
 ### Album / Year / Genre fixes
 
-A fourth action, off by default, aimed at the Incoming bin (or the N most
+The Metadata tab's action, aimed at the Incoming bin (or the N most
 recently added) - the tracks you're about to mark done and file. It
 *overwrites* three Lexicon fields rather than adding tags, so it works
 differently from the other three:
@@ -496,6 +496,11 @@ button for auto-include tags, gated by a separate "Dry run" checkbox)
 - collapsed into this one, since a DJ shouldn't need two different
 mental models for what's really one action.
 
+The app has two tabs, each its own experience with its own scan
+controls, plan, review list and "Apply all": **Tags** (Genre/Subgenre,
+Mood/Theme, Charts) and **Metadata** (Album / Year / Genre fixes,
+below). A plan from one tab never shows up in the other, and each keeps
+its plan and unsaved checks while you work in the other. On the Tags tab,
 "Generate Plan" has checkboxes for which action(s) to include -
 Genre/Subgenre, Mood/Theme, Charts, any combination, in the same run -
 rather than a DJ needing to run separate scans against the same tracks

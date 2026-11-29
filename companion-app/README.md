@@ -65,10 +65,12 @@ writes anything - "Apply" is the only action that does:
    single track (search by artist/title - each DJ edit of a song is
    its own separate entry, since edit info already lives in the title
    itself) for spot-checking one song without waiting on a real scan -
-   and which action(s) to include via the "Include:" checkboxes
-   (Genre/Subgenre, Mood/Theme, Charts, Album / Year / Genre fixes, any
-   combination; the first three on by default, the fourth off - see
-   "Album / Year / Genre fixes" below). With Genre/Subgenre checked, a checkbox per fetch
+   and, on the **Tags** tab, which action(s) to include via the
+   "Include:" checkboxes (Genre/Subgenre, Mood/Theme, Charts, any
+   combination, all on by default). The app has two tabs, each with its
+   own scan controls, plan, review list and Apply all: **Tags** (these
+   three) and **Metadata** (Album / Year / Genre fixes - see below).
+   With Genre/Subgenre checked, a checkbox per fetch
    source (Discogs, and two independent audio models - discogs-maest
    and genre_discogs400) also appears, letting you turn any off for
    this run entirely - e.g. skip both audio models, by far the slowest
@@ -193,8 +195,8 @@ python charts_apply.py
 
 ## Album / Year / Genre fixes
 
-Tick **Album / Year / Genre fixes**, pick **Incoming** (or **Most recently
-added**), and Generate Plan. For each track it checks the Album Title,
+Open the **Metadata** tab, pick **Incoming** (or **Most recently
+added**, or set a count for a bigger scan), and Generate Plan. For each track it checks the Album Title,
 Year and Genre fields and proposes fixes - see the top-level README's
 "Album / Year / Genre fixes" section for the rules and how reliable the
 suggestions are. In the review list each fix is a row:
