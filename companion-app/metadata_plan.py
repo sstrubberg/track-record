@@ -310,6 +310,18 @@ def suggest_album_year(track: dict, info: dict | None) -> list[dict]:
             why = f"no source supports {year} ({seen})"
             why += " - this is a remix/version, so they may be describing the original song" if version else " - they don't agree with each other, so no suggestion"
         rows.append(_row(track, "year", year, new, conf, why, "years", None, sources))
+
+    # Fixing the album is the moment to confirm the year too (a new album
+    # can come with a different year), so an album row always gets a Year
+    # row beside it. When the year itself wasn't flagged this one is just
+    # an empty box with the current year as the old value: nothing is
+    # suggested or pre-checked, and typing a year checks it like any row.
+    if any(r["field"] == "albumTitle" for r in rows) and not any(r["field"] == "year" for r in rows):
+        why = f"year {year} looks fine ({seen or 'no source had this song'})"
+        if release and release.get("year") and release["year"] != year:
+            why += f"; MusicBrainz dates the original album {release['year']}"
+        rows.append(_row(track, "year", year, None, 0.0, why + " - type a year only if the album changes it",
+                         "years", None, sources))
     return rows
 
 

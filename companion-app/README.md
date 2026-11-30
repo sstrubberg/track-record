@@ -203,7 +203,9 @@ suggestions are. In the review list each fix is a row:
 ~~old value~~ → an editable box with the suggestion. **Nothing is
 pre-checked** - these overwrite existing values - but typing into a box
 checks it. A row with no suggestion has an empty box; type the
-answer in or leave it unchecked.
+answer in or leave it unchecked. Whenever a track has an Album row, it also
+gets a Year row beside it - empty if the year looks fine - so you can confirm
+or change the year in the same pass (a new album can mean a new year).
 Every expanded track has a **Copy artist - title** button at the bottom, beside Apply: it
 puts "Artist - Title" on the clipboard (DJ-pool tags like "(CLEAN)",
 "(MM Edit)", "(ACA Drop In)" and "(Hook-Verse-Bridge Only)" removed, real mix names and featured artists kept) so you can
