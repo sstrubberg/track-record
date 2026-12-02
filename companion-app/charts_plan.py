@@ -66,6 +66,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import lexicon_client
 import scoring
+from fetch.musicbrainz import strip_version_marker
 
 CHARTS_DIR = Path(__file__).resolve().parent / "charts"
 PLAN_FILE = Path(__file__).resolve().parent / "charts_plan.json"
@@ -285,7 +286,7 @@ def fetch_candidates(
     exception, so it's worth explaining rather than leaving silent."""
     bt = _import_billboard_tag()
 
-    artist, title = track.get("artist") or "", track.get("title") or ""
+    artist, title = track.get("artist") or "", strip_version_marker(track.get("title") or "")
     if bt.is_excluded(current_tag_names, title):
         return [], "excluded"
 

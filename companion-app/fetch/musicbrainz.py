@@ -47,7 +47,20 @@ ARTIST_LEVEL_SCORE = 0.5
 _PAREN_SUFFIX = re.compile(r"\s*[\(\[][^)\]]*[)\]]")
 
 
+# A DJ's own copy/revision marker stuck on after the last bracket:
+# "Baby Boy (CLEAN) (MM Redrum Edit)v2". Left in place it survives the
+# bracket strip glued to the song name ("Baby Boyv2") and every lookup
+# comes back empty. Only matched right after a closing bracket, so a song
+# whose real name ends in "V2" is left alone.
+_VERSION_MARKER_SUFFIX = re.compile(r"(?<=[\)\]])\s*v\.?\s?\d{1,2}\s*$", re.I)
+
+
+def strip_version_marker(title: str) -> str:
+    return _VERSION_MARKER_SUFFIX.sub("", title or "")
+
+
 def _strip_edit_suffixes(title: str) -> str:
+    title = strip_version_marker(title)
     stripped = _PAREN_SUFFIX.sub("", title).strip()
     return stripped or title
 

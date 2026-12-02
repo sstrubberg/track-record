@@ -462,7 +462,10 @@ differently from the other three:
   instead when two sources each put the song first on a different album
   (the usual single / EP / album split), when the album is more than a year
   or so later than the song, or when it is just a single named after the
-  song. If MusicBrainz has nothing but two other sources agree, that
+  song - unless two other sources put the song on a real album from the
+  same time, in which case that album is proposed. Titles are searched
+  without DJ copy markers ("...(MM Redrum Edit)v2"), and accents are
+  ignored when matching names ("Beyonce" finds "Beyoncé"). If MusicBrainz has nothing but two other sources agree, that
   album is proposed; otherwise the box is left empty with what each source
   said.
   On the hand-checked set this raised year rows on about 1 track in 10,

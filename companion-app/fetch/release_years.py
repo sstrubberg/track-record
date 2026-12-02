@@ -44,6 +44,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -88,7 +89,11 @@ def is_version_title(title: str) -> bool:
 
 
 def _norm(s: str | None) -> str:
-    s = re.sub(r"[\(\[].*?[\)\]]", "", (s or "").lower())
+    # Fold accents first ("Beyoncé" -> "beyonce"): the services spell names
+    # properly, libraries often don't, and dropping the letter instead
+    # ("beyonc") meant they never matched.
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode()
+    s = re.sub(r"[\(\[].*?[\)\]]", "", s.lower())
     return re.sub(r"[^a-z0-9]+", "", s)
 
 
@@ -306,6 +311,22 @@ def agreed_album(albums: dict, title: str) -> tuple[str, list[str]] | None:
     """When MusicBrainz has no album: one that two or more other sources
     list first: (album, sources)."""
     return _agreeing(_first_picks(albums, title))
+
+
+def parent_album(albums: dict, title: str, song_year: int | None) -> tuple[str, list[str]] | None:
+    """When the only proposal is a single named after the song: the album
+    the other sources put it on - one source lists it first, at least two
+    list it at all, and it dates from about the song's year (so a later
+    greatest-hits doesn't win). (album, sources) or None."""
+    for pick in _first_picks(albums, title).values():
+        if is_single_named(pick, title) or "sampler" in pick.lower() or " / " in pick:
+            continue
+        support = album_support(albums, pick)
+        years = [c["year"] for n in support for c in albums.get(n) or []
+                 if same_album(pick, c["name"]) and c.get("year")]
+        if len(support) >= 2 and (not song_year or not years or min(years) <= song_year + 1):
+            return pick, support
+    return None
 
 
 def _load_cache() -> dict:

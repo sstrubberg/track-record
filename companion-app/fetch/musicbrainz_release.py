@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -74,7 +75,9 @@ JUNK_ALBUM_RE = re.compile(
     r"smash! hits|\bhits? (of|\d)|best of|house jam|"
     r"sped up|\(remixes\)|\bremixed?\b|^untitled$|^unknown|\(canada version|\(international version|"
     r"\(explicit version\)|\(complete set\)|\(deluxe\)|expanded edition|anniversary|"
-    r"super hits|^compilation$|\bmix \d+\b|\bsessions? \d+\b",
+    r"super hits|^compilation$|\bmix \d+\b|\bsessions? \d+\b|"
+    # DJ-service discs: "PC Disc - Special For Radio", "Radio Extra Oct/Nov 2016"
+    r"\bpc disc\b|special for radio|\bradio extra\b|\bx-mix\b|bolinger super sounds",
     re.I,
 )
 
@@ -84,7 +87,11 @@ class LookupUnavailable(Exception):
 
 
 def _norm(s: str | None) -> str:
-    s = re.sub(r"[\(\[].*?[\)\]]", "", (s or "").lower())
+    # Fold accents first ("Beyoncé" -> "beyonce"): the services spell names
+    # properly, libraries often don't, and dropping the letter instead
+    # ("beyonc") meant they never matched.
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode()
+    s = re.sub(r"[\(\[].*?[\)\]]", "", s.lower())
     return re.sub(r"[^a-z0-9]+", "", s)
 
 

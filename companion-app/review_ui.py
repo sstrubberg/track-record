@@ -142,6 +142,7 @@ import mood_plan
 import plan as genre_plan_module
 import scan_progress
 import scoring
+from fetch.musicbrainz import strip_version_marker
 
 GENRE_PLAN_FILE = Path(__file__).resolve().parent / "genre_plan.json"
 MOOD_PLAN_FILE = Path(__file__).resolve().parent / "mood_plan.json"
@@ -174,7 +175,7 @@ def _is_pool_tag(inner: str) -> bool:
 
 def search_text(artist: str | None, title: str | None) -> str:
     """"Artist - Title" for pasting into a search box, DJ-pool tags removed."""
-    raw = title or ""
+    raw = strip_version_marker(title or "")
     clean = _BRACKET.sub(lambda m: "" if _is_pool_tag(m.group(1)) else m.group(0), raw)
     clean = re.sub(r"\s*-{2,}\s*[\(\[].*$", "", clean)  # "---(sample note)" the pool appends
     clean = re.sub(r"\s+", " ", clean).strip() or raw
@@ -284,7 +285,8 @@ def _song_key(artist: str | None, title: str | None) -> tuple[str, str, str | No
     to treat "Promiscuous (Intro Clean)" and "Promiscuous (Quick Hit
     Clean)" as edits of one song, while keeping a remix's own edits
     grouped only with each other (see _remix_identity)."""
-    stripped_title = _EDIT_SUFFIX_RE.sub("", title or "").strip().lower()
+    title = strip_version_marker(title or "")
+    stripped_title = _EDIT_SUFFIX_RE.sub("", title).strip().lower()
     return (
         _primary_artist((artist or "").strip()).lower(),
         stripped_title or (title or "").strip().lower(),  # don't key on "" if stripping ate the whole title

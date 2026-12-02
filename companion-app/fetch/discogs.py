@@ -21,6 +21,8 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
+from fetch.musicbrainz import strip_version_marker
+
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 BASE = "https://api.discogs.com"
@@ -38,6 +40,7 @@ _PAREN_SUFFIX = re.compile(r"\s*[\(\[][^)\]]*[)\]]")
 
 
 def _strip_edit_suffixes(title: str) -> str:
+    title = strip_version_marker(title)  # trailing "v2" after the brackets
     stripped = _PAREN_SUFFIX.sub("", title).strip()
     return stripped or title
 

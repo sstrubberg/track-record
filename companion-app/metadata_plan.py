@@ -267,7 +267,14 @@ def suggest_album_year(track: dict, info: dict | None) -> list[dict]:
                 conf = max(base, 0.75)
             else:
                 conf = base
-            rows.append(_row(track, "albumTitle", track.get("albumTitle"), release["album"], conf,
+            proposed = release["album"]
+            parent = ry.is_single_named(proposed, title) and ry.parent_album(all_albums, title, cons["year"])
+            if parent:
+                proposed, names = parent[0], " and ".join(ry.SOURCE_LABELS[n] for n in parent[1])
+                conf = 0.85 if len(parent[1]) >= 3 else 0.75
+                why = (f"album looks wrong - MusicBrainz only has the single \"{release['album']}\"; "
+                       f"{names} put the song on \"{proposed}\"")
+            rows.append(_row(track, "albumTitle", track.get("albumTitle"), proposed, conf,
                              why, "musicbrainz", mb_url, sources))
         else:
             all_albums = info.get("albums") or {}
